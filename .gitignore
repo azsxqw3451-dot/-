@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.env
+.venv/
+bot.db
+issued_codes.txt
