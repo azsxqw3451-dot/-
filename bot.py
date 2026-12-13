@@ -1,11 +1,13 @@
 import asyncio
+import hmac
 import html
 import logging
 import os
 import secrets
 import sqlite3
 import string
-from datetime import datetime
+import time
+from datetime import datetime, timezone
 
 from aiohttp import ClientSession, web
 from aiogram import Bot, Dispatcher, F, Router
@@ -22,8 +24,7 @@ from aiogram.types import (
     Message,
 )
 
-# ================= SETTINGS =================
-# Пример токенов (обязательно смените и перенесите в Environment Variables на Render)
+# ================= НАСТРОЙКИ (ВСЕ ВАШИ ПРИМЕРЫ И ID) =================
 BOT_TOKEN = os.getenv(
     "BOT_TOKEN",
     "9251208086:AAGP7ztiuaEvJAkq28WN33A5vh6baYouW4A",
@@ -35,37 +36,60 @@ DEFAULT_SEND_TOKEN = os.getenv(
 ).strip()
 
 ADMIN_IDS = [8273629569]
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin12345").strip()
 
+# На Render URL подставится сам из RENDER_EXTERNAL_URL
+SITE_URL = (
+    os.getenv("SITE_URL")
+    or os.getenv("RENDER_EXTERNAL_URL")
+    or "https://example.com"
+).rstrip("/")
+SUPPORT_CONTACT = os.getenv("SUPPORT_CONTACT", "@your_support")
+
+# Товар, цены, рефералка
 ITEM_TITLE = "CDK Gemini Pro Xiaomi 3 Month (Full) - For Buy >20"
 ITEM_PRICE = 0.50
 MIN_QTY = 20
 REFERRAL_PERCENT = 0.01
 DEFAULT_STOCK = 2643
-DEFAULT_SOLD = 40984
-DEFAULT_LANG = "hi"  # Default: Hindi (switchable to zh / en)
+DEFAULT_SOLD = 0
+DEFAULT_LANG = "hi"  # По умолчанию хинди (доступны hi / zh / en)
 
+# Генерация claim-токенов (пример: G3-ypGD4EJ4ZsyohrdHap8PoQhk)
 CODE_PREFIX = "G3-"
 CODE_RANDOM_LEN = 24
+CODE_EXAMPLE = "G3-ypGD4EJ4ZsyohrdHap8PoQhk"
 CODES_LOG_FILE = "issued_codes.txt"
 DB_FILE = "bot.db"
 
-# Default fallback values (can be changed live in /admin or via Render Env Vars)
+# Таймер ориентировочного ожидания на сайте (шаг каждые 2 реальных часа)
+SLA_MIN_HOURS = 30
+SLA_MAX_HOURS = 37
+STEP_HOURS = 2
+
+# Примеры реквизитов (меняются в любой момент через /admin в боте)
 DEFAULT_CRYPTO_ADDR = os.getenv(
     "CRYPTO_ADDRESSES",
-    "USDT (TRC20): NOT_SET\nUSDT (TON): NOT_SET",
+    "USDT (TRC20): TYourTRC20AddressHere123456789\n"
+    "USDT (TON): UQYourTonAddressHere123456789\n"
+    "USDT (BEP20): 0xYourBEP20AddressHere123456789",
 )
 DEFAULT_SEND_MANUAL = os.getenv("SEND_MANUAL", "@your_send_username | https://t.me/send")
-
-WEB_SHOP_URL = os.getenv("WEB_SHOP_URL", "https://example.com")
-SUPPORT_CONTACT = os.getenv("SUPPORT_CONTACT", "@your_support")
 CRYPTO_PAY_API = "https://pay.crypt.bot/api"
-# ============================================
+# =====================================================================
 
 logging.basicConfig(level=logging.INFO)
 router = Router()
+ADMIN_SESSIONS: set[str] = set()
+BOT_INSTANCE: Bot | None = None
 
+METHOD_RU = {
+    "send": "@send (CryptoBot)",
+    "crypto": "Крипто-адрес",
+    "balance": "Баланс бота",
+}
 
-# ================= LOCALIZATION (HI / EN / ZH) =================
+# ================= ЛОКАЛИЗАЦИЯ ПОЛЬЗОВАТЕЛЕЙ (HI / EN / ZH) =================
 TEXTS = {
     "hi": {
         "rank_reg": "सामान्य",
@@ -79,14 +103,13 @@ TEXTS = {
         ),
         "btn_promo": "📱 GEMINI PRO XIAOMI 3 महीने",
         "btn_shop": "🔥 दुकान 🔥",
-        "btn_web": "🌐 वेब-शॉप",
+        "btn_web": "🌐 ऑर्डर पोर्टल",
         "btn_dep": "💳 टॉप-अप",
         "btn_bal": "💰 बैलेंस",
         "btn_stat": "📊 स्टेटस",
         "btn_sup": "💬 सहायता",
         "btn_ref": "👥 रेफरल (1%)",
         "btn_top": "🏆 आज के टॉप रेफरल",
-        "btn_api": "🔑 API Docs & Key",
         "btn_lang": "🌐 भाषा / Language",
         "btn_back": "⬅️ वापस",
         "btn_cancel": "⬅️ रद्द करें",
@@ -94,9 +117,8 @@ TEXTS = {
         "shop_title": "🛍 <b>खरीदने के लिए उत्पाद चुनें:</b>",
         "product": (
             "🎁 <b>{title}</b>\n\n"
-            "🟡 CDK Upgrade Gemini Pro + 5TB 3 month (Full) - NO NEED CARD\n"
-            "⚠️ WARRANTY 3 DAY FOR CDK. NO WARRANTY AFTER ACTIVE.\n"
-            "✅ FULL TYPE - Min order: <b>{min_qty} pcs</b>\n\n"
+            "🟡 CDK Upgrade Gemini Pro + 5TB 3 month (Full)\n"
+            "✅ Min order: <b>{min_qty} pcs</b>\n\n"
             "🔹 <b>कीमत:</b> ${price:.2f} / 1 पीस\n"
             "💵 <b>न्यूनतम ऑर्डर:</b> {min_qty} पीस (${min_total:.2f})\n"
             "📦 <b>स्टॉक:</b> {stock} | 📈 <b>बिक्री:</b> {sold}"
@@ -113,15 +135,12 @@ TEXTS = {
         "btn_pay_bal": "💰 बैलेंस से भुगतान (${bal:.2f})",
         "expired": "सेशन समाप्त हो गया, फिर से शुरू करें।",
         "low_bal": "पर्याप्त बैलेंस नहीं है!",
-        "m_send": "@send (CryptoBot)",
-        "m_crypto": "क्रिप्टो एड्रेस",
-        "m_balance": "बॉट बैलेंस",
         "bal_ok": "✅ <b>ऑर्डर #{oid} बनाया गया!</b>\n<b>${total:.2f}</b> बैलेंस से कटे। एडमिन पुष्टि की प्रतीक्षा करें।",
         "send_api_msg": "🤖 <b>@send इनवॉइस तैयार है</b>\n💵 राशि: <b>${total:.2f} USDT</b>\n\n1. नीचे बटन से भुगतान करें\n2. फिर <b>«भुगतान जांचें»</b> दबाएं।",
         "btn_open_send": "🤖 @send में भुगतान करें (${total:.2f})",
         "btn_chk_paid": "🔄 भुगतान जांचें",
         "inv_not_paid": "⏳ अभी भुगतान प्राप्त नहीं हुआ है। कृपया भुगतान पूरा करके पुनः प्रयास करें।",
-        "inv_err": "❌ @send इनवॉइस बनाने में त्रुटि। कृपया क्रिप्टो एड्रेस चुनें या बाद में प्रयास करें।",
+        "inv_err": "❌ @send इनवॉइस बनाने में त्रुटि। कृपया क्रिप्टो एड्रेस चुनें।",
         "send_man_msg": "🤖 <b>@send से भुगतान</b>\nराशि: <b>${total:.2f}</b>\n👉 {manual}\n\nभुगतान के बाद चेक लिंक या विवरण यहाँ भेजें।",
         "crypto_msg": "💳 <b>क्रिप्टो एड्रेस पर भुगतान</b>\nराशि: <b>${total:.2f}</b>\n\n<code>{addr}</code>\n\nट्रांसफर के बाद TXID यहाँ भेजें।",
         "ord_sent": "⏳ <b>ऑर्डर #{oid} सत्यापन के लिए भेजा गया!</b>\nमात्रा: <b>{qty}</b> | राशि: <b>${total:.2f}</b>\nएडमिन की पुष्टि के बाद कोड यहीं आएंगे।",
@@ -131,30 +150,18 @@ TEXTS = {
         "dep_sent": "⏳ टॉप-अप #{did} (<b>${amt:.2f}</b>) सत्यापन के लिए भेजा गया।",
         "bal_info": "💰 <b>बैलेंस:</b> ${bal:.2f}\n🛍 <b>कुल खर्च:</b> ${spent:.2f}\n🎁 <b>रेफरल कमाई (1%):</b> ${ref:.2f}",
         "stat_info": "📊 <b>स्टेटस</b>\n🟢 बॉट: ऑनलाइन\n📦 स्टॉक: <b>{stock}</b>\n📈 बिक्री: <b>{sold}</b>",
-        "sup_info": "💬 <b>सहायता:</b> {sup}",
+        "sup_info": "💬 <b>सहायता:</b> {sup}\n🌐 टिकट पोर्टल: {site}",
         "ref_info": "👥 <b>रेफरल प्रोग्राम (1%)</b>\n🔗 https://t.me/{bot}?start={uid}\n👤 आमंत्रित: <b>{cnt}</b>\n💰 कमाई: <b>${ref:.2f}</b>",
         "top_title": "🏆 <b>आज के टॉप रेफरल</b>\n",
         "top_empty": "आज अभी तक कोई रेफरल नहीं है।",
-        "api_info": "🔑 <b>API Docs & Key</b>\nसंपर्क करें: {sup}",
         "lang_pick": "🌐 <b>भाषा चुनें / Select language / 选择语言:</b>",
         "lang_ok": "✅ भाषा हिन्दी में बदल दी गई!",
-        "ord_ok_user": "✅ <b>ऑर्डर #{oid} स्वीकृत!</b>\n📦 {title}\n🔢 कोड: <b>{cnt}</b>\n\n",
+        "ord_ok_user": "✅ <b>ऑर्डर #{oid} स्वीकृत!</b>\n📦 {title}\n🔢 कोड: <b>{cnt}</b>\n🌐 पोर्टल पर एक्टिवेट करें: {site}\n\n",
         "in_file": "कोड नीचे फ़ाइल में हैं 👇",
         "ord_no_user": "❌ <b>ऑर्डर #{oid} अस्वीकृत किया गया।</b> सहायता: {sup}",
         "dep_ok_user": "✅ आपका बैलेंस <b>+${amt:.2f}</b> टॉप-अप हो गया (अनुरोध #{did})।",
         "dep_no_user": "❌ टॉप-अप #{did} अस्वीकृत किया गया।",
         "ref_bonus": "🎉 <b>रेफरल बोनस (1%)!</b>\nऑर्डर #{oid} से आपके बैलेंस में <b>+${bonus:.2f}</b> जोड़े गए!",
-        "adm_title": "🛠 <b>एडमिन पैनल</b>",
-        "adm_pend": "⏳ लंबित ऑर्डर",
-        "adm_stats": "📊 आंकड़े",
-        "adm_stock": "📦 स्टॉक बदलें",
-        "adm_crypto": "💳 क्रिप्टो एड्रेस",
-        "adm_send": "🤖 @send सेटिंग्स",
-        "adm_exp": "📄 कोड एक्सपोर्ट (.txt)",
-        "adm_no_pend": "✅ कोई लंबित ऑर्डर नहीं।",
-        "adm_done": "पहले ही संसाधित!",
-        "adm_ok_btn": "✅ पुष्टि करें और कोड भेजें",
-        "adm_no_btn": "❌ अस्वीकृत करें",
     },
     "en": {
         "rank_reg": "Regular",
@@ -168,14 +175,13 @@ TEXTS = {
         ),
         "btn_promo": "📱 GEMINI PRO XIAOMI 3 MONTHS",
         "btn_shop": "🔥 Shop 🔥",
-        "btn_web": "🌐 Web Shop",
+        "btn_web": "🌐 Claim Portal",
         "btn_dep": "💳 Deposit",
         "btn_bal": "💰 Balance",
         "btn_stat": "📊 Status",
         "btn_sup": "💬 Support",
         "btn_ref": "👥 Referral (1%)",
         "btn_top": "🏆 Top Referrals Today",
-        "btn_api": "🔑 API Docs & Key",
         "btn_lang": "🌐 Language",
         "btn_back": "⬅️ Back",
         "btn_cancel": "⬅️ Cancel",
@@ -183,9 +189,8 @@ TEXTS = {
         "shop_title": "🛍 <b>Select a product:</b>",
         "product": (
             "🎁 <b>{title}</b>\n\n"
-            "🟡 CDK Upgrade Gemini Pro + 5TB 3 month (Full) - NO NEED CARD\n"
-            "⚠️ WARRANTY 3 DAY FOR CDK. NO WARRANTY AFTER ACTIVE.\n"
-            "✅ FULL TYPE - Min order: <b>{min_qty} pcs</b>\n\n"
+            "🟡 CDK Upgrade Gemini Pro + 5TB 3 month (Full)\n"
+            "✅ Min order: <b>{min_qty} pcs</b>\n\n"
             "🔹 <b>Price:</b> ${price:.2f} / 1 pc\n"
             "💵 <b>Min order:</b> {min_qty} pcs (${min_total:.2f})\n"
             "📦 <b>Stock:</b> {stock} | 📈 <b>Sold:</b> {sold}"
@@ -202,15 +207,12 @@ TEXTS = {
         "btn_pay_bal": "💰 Pay with Balance (${bal:.2f})",
         "expired": "Session expired, start again.",
         "low_bal": "Insufficient balance!",
-        "m_send": "@send (CryptoBot)",
-        "m_crypto": "Crypto Address",
-        "m_balance": "Bot Balance",
         "bal_ok": "✅ <b>Order #{oid} created!</b>\n<b>${total:.2f}</b> deducted from balance. Wait for admin confirmation.",
         "send_api_msg": "🤖 <b>@send Invoice Ready</b>\n💵 Amount: <b>${total:.2f} USDT</b>\n\n1. Pay via button below\n2. Click <b>«Check Payment»</b>.",
         "btn_open_send": "🤖 Pay via @send (${total:.2f})",
         "btn_chk_paid": "🔄 Check Payment",
         "inv_not_paid": "⏳ Payment not received yet. Complete payment and click check again.",
-        "inv_err": "❌ Failed to create @send invoice. Use Crypto Address or try later.",
+        "inv_err": "❌ Failed to create @send invoice. Use Crypto Address.",
         "send_man_msg": "🤖 <b>Pay via @send</b>\nAmount: <b>${total:.2f}</b>\n👉 {manual}\n\nSend check link or payment details here.",
         "crypto_msg": "💳 <b>Transfer to Crypto Address</b>\nAmount: <b>${total:.2f}</b>\n\n<code>{addr}</code>\n\nSend TXID (transaction hash) here.",
         "ord_sent": "⏳ <b>Order #{oid} sent for review!</b>\nQty: <b>{qty}</b> | Total: <b>${total:.2f}</b>\nCodes will be sent here after admin approval.",
@@ -220,30 +222,18 @@ TEXTS = {
         "dep_sent": "⏳ Deposit #{did} (<b>${amt:.2f}</b>) sent to admin for review.",
         "bal_info": "💰 <b>Balance:</b> ${bal:.2f}\n🛍 <b>Spent:</b> ${spent:.2f}\n🎁 <b>Referral Earnings (1%):</b> ${ref:.2f}",
         "stat_info": "📊 <b>Status</b>\n🟢 Bot: Online\n📦 Stock: <b>{stock}</b>\n📈 Sold: <b>{sold}</b>",
-        "sup_info": "💬 <b>Support:</b> {sup}",
+        "sup_info": "💬 <b>Support:</b> {sup}\n🌐 Ticket Portal: {site}",
         "ref_info": "👥 <b>Referral Program (1%)</b>\n🔗 https://t.me/{bot}?start={uid}\n👤 Invited: <b>{cnt}</b>\n💰 Earned: <b>${ref:.2f}</b>",
         "top_title": "🏆 <b>Top Referrals Today</b>\n",
         "top_empty": "No referrals today yet.",
-        "api_info": "🔑 <b>API Docs & Key</b>\nContact: {sup}",
         "lang_pick": "🌐 <b>Select language / अपनी भाषा चुनें / 选择语言:</b>",
         "lang_ok": "✅ Language switched to English!",
-        "ord_ok_user": "✅ <b>Order #{oid} approved!</b>\n📦 {title}\n🔢 Codes: <b>{cnt}</b>\n\n",
+        "ord_ok_user": "✅ <b>Order #{oid} approved!</b>\n📦 {title}\n🔢 Codes: <b>{cnt}</b>\n🌐 Activate on portal: {site}\n\n",
         "in_file": "Codes attached in the file below 👇",
         "ord_no_user": "❌ <b>Order #{oid} rejected.</b> Support: {sup}",
         "dep_ok_user": "✅ Balance topped up by <b>+${amt:.2f}</b> (request #{did}).",
         "dep_no_user": "❌ Deposit #{did} rejected.",
         "ref_bonus": "🎉 <b>Referral Bonus (1%)!</b>\nOrder #{oid} credited <b>+${bonus:.2f}</b> to your balance!",
-        "adm_title": "🛠 <b>Admin Panel</b>",
-        "adm_pend": "⏳ Pending Orders",
-        "adm_stats": "📊 Statistics",
-        "adm_stock": "📦 Update Stock",
-        "adm_crypto": "💳 Crypto Addresses",
-        "adm_send": "🤖 @send Settings",
-        "adm_exp": "📄 Export Codes (.txt)",
-        "adm_no_pend": "✅ No pending orders.",
-        "adm_done": "Already processed!",
-        "adm_ok_btn": "✅ Approve & Send Codes",
-        "adm_no_btn": "❌ Reject",
     },
     "zh": {
         "rank_reg": "普通",
@@ -257,14 +247,13 @@ TEXTS = {
         ),
         "btn_promo": "📱 GEMINI PRO XIAOMI 3个月",
         "btn_shop": "🔥 商店 🔥",
-        "btn_web": "🌐 网页商店",
+        "btn_web": "🌐 订单门户",
         "btn_dep": "💳 充值",
         "btn_bal": "💰 余额",
         "btn_stat": "📊 状态",
         "btn_sup": "💬 客服",
         "btn_ref": "👥 推广返利 (1%)",
         "btn_top": "🏆 今日邀请榜",
-        "btn_api": "🔑 API Docs & Key",
         "btn_lang": "🌐 语言 / Language",
         "btn_back": "⬅️ 返回",
         "btn_cancel": "⬅️ 取消",
@@ -272,9 +261,8 @@ TEXTS = {
         "shop_title": "🛍 <b>请选择商品:</b>",
         "product": (
             "🎁 <b>{title}</b>\n\n"
-            "🟡 CDK Upgrade Gemini Pro + 5TB 3 month (Full) - NO NEED CARD\n"
-            "⚠️ WARRANTY 3 DAY FOR CDK. NO WARRANTY AFTER ACTIVE.\n"
-            "✅ FULL TYPE - 起购: <b>{min_qty} 件</b>\n\n"
+            "🟡 CDK Upgrade Gemini Pro + 5TB 3 month (Full)\n"
+            "✅ 起购: <b>{min_qty} 件</b>\n\n"
             "🔹 <b>单价:</b> ${price:.2f} / 件\n"
             "💵 <b>起购:</b> {min_qty} 件 (${min_total:.2f})\n"
             "📦 <b>库存:</b> {stock} | 📈 <b>已售:</b> {sold}"
@@ -291,15 +279,12 @@ TEXTS = {
         "btn_pay_bal": "💰 余额支付 (${bal:.2f})",
         "expired": "会话已过期，请重试。",
         "low_bal": "余额不足！",
-        "m_send": "@send (CryptoBot)",
-        "m_crypto": "加密货币地址",
-        "m_balance": "机器人余额",
         "bal_ok": "✅ <b>订单 #{oid} 已创建！</b>\n已扣余额 <b>${total:.2f}</b>，请等待管理员确认。",
         "send_api_msg": "🤖 <b>@send 账单已生成</b>\n💵 金额: <b>${total:.2f} USDT</b>\n\n1. 点击下方按钮支付\n2. 支付后点击 <b>«检查付款»</b>。",
         "btn_open_send": "🤖 打开 @send 支付 (${total:.2f})",
         "btn_chk_paid": "🔄 检查付款",
         "inv_not_paid": "⏳ 暂未检测到付款，请完成支付后再次点击检查。",
-        "inv_err": "❌ 创建 @send 账单失败，请改用加密货币地址或稍后重试。",
+        "inv_err": "❌ 创建 @send 账单失败，请改用加密货币地址。",
         "send_man_msg": "🤖 <b>通过 @send 支付</b>\n金额: <b>${total:.2f}</b>\n👉 {manual}\n\n付款后请在此发送支票链接或备注。",
         "crypto_msg": "💳 <b>转账至加密货币地址</b>\n金额: <b>${total:.2f}</b>\n\n<code>{addr}</code>\n\n转账后请发送 TXID (交易哈希)。",
         "ord_sent": "⏳ <b>订单 #{oid} 已提交审核！</b>\n数量: <b>{qty}</b> | 金额: <b>${total:.2f}</b>\n管理员确认后卡密将自动发送至此。",
@@ -309,30 +294,18 @@ TEXTS = {
         "dep_sent": "⏳ 充值申请 #{did} (<b>${amt:.2f}</b>) 已提交审核。",
         "bal_info": "💰 <b>余额:</b> ${bal:.2f}\n🛍 <b>累计消费:</b> ${spent:.2f}\n🎁 <b>推广返利 (1%):</b> ${ref:.2f}",
         "stat_info": "📊 <b>状态</b>\n🟢 机器人: 在线\n📦 库存: <b>{stock}</b>\n📈 已售: <b>{sold}</b>",
-        "sup_info": "💬 <b>客服:</b> {sup}",
+        "sup_info": "💬 <b>客服:</b> {sup}\n🌐 工单门户: {site}",
         "ref_info": "👥 <b>推广返利 (1%)</b>\n🔗 https://t.me/{bot}?start={uid}\n👤 已邀请: <b>{cnt}</b>\n💰 返利收益: <b>${ref:.2f}</b>",
         "top_title": "🏆 <b>今日邀请榜</b>\n",
         "top_empty": "今日暂无邀请。",
-        "api_info": "🔑 <b>API Docs & Key</b>\n请联系: {sup}",
         "lang_pick": "🌐 <b>选择语言 / Select language / अपनी भाषा चुनें:</b>",
         "lang_ok": "✅ 语言已切换为中文！",
-        "ord_ok_user": "✅ <b>订单 #{oid} 已确认！</b>\n📦 {title}\n🔢 卡密数量: <b>{cnt}</b>\n\n",
+        "ord_ok_user": "✅ <b>订单 #{oid} 已确认！</b>\n📦 {title}\n🔢 卡密数量: <b>{cnt}</b>\n🌐 在门户激活: {site}\n\n",
         "in_file": "卡密在下方文件中 👇",
         "ord_no_user": "❌ <b>订单 #{oid} 已被拒绝。</b> 客服: {sup}",
         "dep_ok_user": "✅ 余额已充值 <b>+${amt:.2f}</b> (单号 #{did})。",
         "dep_no_user": "❌ 充值申请 #{did} 已被拒绝。",
         "ref_bonus": "🎉 <b>推广返利 (1%)！</b>\n订单 #{oid} 为您带来 <b>+${bonus:.2f}</b> 奖励！",
-        "adm_title": "🛠 <b>管理后台</b>",
-        "adm_pend": "⏳ 待审核订单",
-        "adm_stats": "📊 数据统计",
-        "adm_stock": "📦 修改库存",
-        "adm_crypto": "💳 收款地址",
-        "adm_send": "🤖 @send 设置",
-        "adm_exp": "📄 导出卡密 (.txt)",
-        "adm_no_pend": "✅ 暂无待审核订单。",
-        "adm_done": "已处理！",
-        "adm_ok_btn": "✅ 确认并发放卡密",
-        "adm_no_btn": "❌ 拒绝",
     },
 }
 
@@ -343,11 +316,7 @@ def tr(lang: str, key: str, **kw) -> str:
     return s.format(**kw) if kw else s
 
 
-def m_label(lang: str, code: str) -> str:
-    return tr(lang, f"m_{code}") if code in ("send", "crypto", "balance") else code
-
-
-# ================= DATABASE =================
+# ================= БАЗА ДАННЫХ (БОТ + САЙТ) =================
 def init_db():
     with sqlite3.connect(DB_FILE) as conn:
         c = conn.cursor()
@@ -358,10 +327,10 @@ def init_db():
                 lang TEXT DEFAULT 'hi', created_at TEXT
             )
         """)
-        cols = {r[1] for r in c.execute("PRAGMA table_info(users)").fetchall()}
-        if "ref_earned" not in cols:
+        ucols = {r[1] for r in c.execute("PRAGMA table_info(users)").fetchall()}
+        if "ref_earned" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN ref_earned REAL DEFAULT 0")
-        if "lang" not in cols:
+        if "lang" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN lang TEXT DEFAULT 'hi'")
 
         c.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
@@ -381,9 +350,48 @@ def init_db():
         c.execute("""
             CREATE TABLE IF NOT EXISTS issued_codes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE,
-                order_id INTEGER, user_id INTEGER, created_at TEXT
+                order_id INTEGER, user_id INTEGER, claimed INTEGER DEFAULT 0, created_at TEXT
             )
         """)
+        iccols = {r[1] for r in c.execute("PRAGMA table_info(issued_codes)").fetchall()}
+        if "claimed" not in iccols:
+            c.execute("ALTER TABLE issued_codes ADD COLUMN claimed INTEGER DEFAULT 0")
+
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS order_tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                public_id TEXT UNIQUE,
+                claim_token TEXT UNIQUE,
+                contact TEXT,
+                details TEXT,
+                consent_at INTEGER,
+                status TEXT DEFAULT 'in_progress',
+                operator_note TEXT DEFAULT '',
+                created_at INTEGER,
+                updated_at INTEGER
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS support_tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                public_id TEXT UNIQUE,
+                order_ref TEXT,
+                contact TEXT,
+                subject TEXT,
+                status TEXT DEFAULT 'open',
+                created_at INTEGER
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS support_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id INTEGER,
+                sender TEXT,
+                body TEXT,
+                created_at INTEGER
+            )
+        """)
+
         defaults = {
             "stock": str(DEFAULT_STOCK),
             "sold": str(DEFAULT_SOLD),
@@ -458,7 +466,7 @@ def gen_codes(order_id: int, user_id: int, qty: int) -> list[str]:
             code = CODE_PREFIX + "".join(secrets.choice(alphabet) for _ in range(CODE_RANDOM_LEN))
             try:
                 conn.execute(
-                    "INSERT INTO issued_codes (code, order_id, user_id, created_at) VALUES (?, ?, ?, ?)",
+                    "INSERT INTO issued_codes (code, order_id, user_id, claimed, created_at) VALUES (?, ?, ?, 0, ?)",
                     (code, order_id, user_id, now),
                 )
                 codes.append(code)
@@ -467,8 +475,18 @@ def gen_codes(order_id: int, user_id: int, qty: int) -> list[str]:
         conn.commit()
     with open(CODES_LOG_FILE, "a", encoding="utf-8") as f:
         for c in codes:
-            f.write(f"{now} | order #{order_id} | user={user_id} | {c}\n")
+            f.write(f"{now} | заказ #{order_id} | user={user_id} | {c}\n")
     return codes
+
+
+async def ping_admins(text: str):
+    if not BOT_INSTANCE:
+        return
+    for aid in ADMIN_IDS:
+        try:
+            await BOT_INSTANCE.send_message(aid, text, disable_web_page_preview=True)
+        except Exception as e:
+            logging.error(f"Notify admin error: {e}")
 
 
 # ================= CRYPTOBOT (@send) API =================
@@ -484,8 +502,7 @@ async def send_create_invoice(amount: float, description: str) -> tuple[int, str
                 data = await r.json()
                 if data.get("ok"):
                     res = data["result"]
-                    url = res.get("bot_invoice_url") or res.get("pay_url")
-                    return int(res["invoice_id"]), url
+                    return int(res["invoice_id"]), res.get("bot_invoice_url") or res.get("pay_url")
     except Exception as e:
         logging.error(f"CryptoPay createInvoice error: {e}")
     return None
@@ -509,7 +526,7 @@ async def send_check_invoice(invoice_id: int) -> str:
     return "error"
 
 
-# ================= FSM STATES =================
+# ================= FSM СОСТОЯНИЯ БОТА =================
 class OrderState(StatesGroup):
     qty = State()
     proof = State()
@@ -529,7 +546,7 @@ class AdminState(StatesGroup):
     send_manual = State()
 
 
-# ================= UI BUILDERS =================
+# ================= ГЛАВНОЕ МЕНЮ ПОЛЬЗОВАТЕЛЯ =================
 def main_text(uid: int, bot_user: str) -> str:
     u = db_get_user(uid)
     lang = u["lang"]
@@ -542,16 +559,15 @@ def main_text(uid: int, bot_user: str) -> str:
 def main_kb(lang: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=tr(lang, "btn_promo"), callback_data="product")],
-        [InlineKeyboardButton(text=tr(lang, "btn_shop"), callback_data="shop"), InlineKeyboardButton(text=tr(lang, "btn_web"), url=WEB_SHOP_URL)],
+        [InlineKeyboardButton(text=tr(lang, "btn_shop"), callback_data="shop"), InlineKeyboardButton(text=tr(lang, "btn_web"), url=SITE_URL)],
         [InlineKeyboardButton(text=tr(lang, "btn_dep"), callback_data="deposit"), InlineKeyboardButton(text=tr(lang, "btn_bal"), callback_data="balance")],
         [InlineKeyboardButton(text=tr(lang, "btn_stat"), callback_data="status"), InlineKeyboardButton(text=tr(lang, "btn_sup"), callback_data="support")],
         [InlineKeyboardButton(text=tr(lang, "btn_ref"), callback_data="referral"), InlineKeyboardButton(text=tr(lang, "btn_top"), callback_data="top_ref")],
-        [InlineKeyboardButton(text=tr(lang, "btn_api"), callback_data="api_docs")],
         [InlineKeyboardButton(text=tr(lang, "btn_lang"), callback_data="lang")],
     ])
 
 
-# ================= USER HANDLERS =================
+# ================= ОБРАБОТЧИКИ ПОЛЬЗОВАТЕЛЕЙ БОТА =================
 @router.message(CommandStart())
 async def cmd_start(message: Message, command: CommandObject, state: FSMContext, bot: Bot):
     await state.clear()
@@ -600,7 +616,6 @@ async def cb_product(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
 
 
-# ---------- BUY FLOW ----------
 @router.callback_query(F.data == "buy_start")
 async def cb_buy_start(cb: CallbackQuery, state: FSMContext):
     lang = db_lang(cb.from_user.id)
@@ -668,7 +683,7 @@ async def cb_order_pay(cb: CallbackQuery, state: FSMContext, bot: Bot):
             ).lastrowid
             conn.commit()
         await state.clear()
-        await notify_admins_order(bot, oid, cb.from_user, qty, total, "balance", "Paid from balance")
+        await notify_admins_order(bot, oid, cb.from_user, qty, total, "balance", "Списано с баланса")
         await cb.message.edit_text(
             tr(lang, "bal_ok", oid=oid, total=total),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=tr(lang, "btn_home"), callback_data="main_menu")]]),
@@ -695,10 +710,7 @@ async def cb_order_pay(cb: CallbackQuery, state: FSMContext, bot: Bot):
 
     await state.update_data(pay_method=method)
     await state.set_state(OrderState.proof)
-    if method == "send":
-        txt = tr(lang, "send_man_msg", total=total, manual=html.escape(db_get("send_manual")))
-    else:
-        txt = tr(lang, "crypto_msg", total=total, addr=html.escape(db_get("crypto_addr")))
+    txt = tr(lang, "send_man_msg", total=total, manual=html.escape(db_get("send_manual"))) if method == "send" else tr(lang, "crypto_msg", total=total, addr=html.escape(db_get("crypto_addr")))
     await cb.message.edit_text(
         txt,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=tr(lang, "btn_cancel"), callback_data="product")]]),
@@ -715,11 +727,9 @@ async def cb_chk_ord_send(cb: CallbackQuery, state: FSMContext, bot: Bot):
     if not inv_id:
         await cb.answer(tr(lang, "expired"), show_alert=True)
         return
-    status = await send_check_invoice(inv_id)
-    if status != "paid":
+    if await send_check_invoice(inv_id) != "paid":
         await cb.answer(tr(lang, "inv_not_paid"), show_alert=True)
         return
-
     proof = f"@send Invoice #{inv_id} [PAID]"
     with sqlite3.connect(DB_FILE) as conn:
         oid = conn.execute(
@@ -757,29 +767,26 @@ async def msg_order_proof(message: Message, state: FSMContext, bot: Bot):
 
 
 async def notify_admins_order(bot: Bot, oid: int, user, qty: int, total: float, method: str, proof: str):
-    uname = f"@{user.username}" if user.username else "no_username"
-    safe_proof = html.escape(proof)
+    uname = f"@{user.username}" if user.username else "нет username"
+    txt = (
+        f"🔔 <b>НОВЫЙ ЗАКАЗ В БОТЕ #{oid}</b>\n\n"
+        f"👤 Покупатель: {html.escape(uname)} (ID: <code>{user.id}</code>)\n"
+        f"🔢 Кол-во: <b>{qty} шт.</b> | 💵 <b>${total:.2f}</b>\n"
+        f"💳 Способ: <b>{html.escape(METHOD_RU.get(method, method))}</b>\n"
+        f"📝 Подтверждение: <code>{html.escape(proof)}</code>"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Подтвердить и выдать коды", callback_data=f"a_ok_o:{oid}")],
+        [InlineKeyboardButton(text="❌ Отклонить заказ", callback_data=f"a_no_o:{oid}")],
+    ])
     for aid in ADMIN_IDS:
-        al = db_lang(aid)
-        txt = (
-            f"🔔 <b>NEW ORDER #{oid}</b>\n\n"
-            f"👤 {html.escape(uname)} (ID: <code>{user.id}</code>)\n"
-            f"📦 {ITEM_TITLE}\n"
-            f"🔢 Qty: <b>{qty}</b> | 💵 <b>${total:.2f}</b>\n"
-            f"💳 {m_label(al, method)}\n"
-            f"📝 Proof: <code>{safe_proof}</code>"
-        )
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=tr(al, "adm_ok_btn"), callback_data=f"a_ok_o:{oid}")],
-            [InlineKeyboardButton(text=tr(al, "adm_no_btn"), callback_data=f"a_no_o:{oid}")],
-        ])
         try:
             await bot.send_message(aid, txt, reply_markup=kb)
         except Exception as e:
             logging.error(f"Admin notify error: {e}")
 
 
-# ---------- DEPOSIT FLOW ----------
+# ---------- ПОПОЛНЕНИЕ ----------
 @router.callback_query(F.data == "deposit")
 async def cb_deposit(cb: CallbackQuery, state: FSMContext):
     lang = db_lang(cb.from_user.id)
@@ -818,7 +825,6 @@ async def cb_dep_pay(cb: CallbackQuery, state: FSMContext):
     if not amt:
         await cb.answer(tr(lang, "expired"), show_alert=True)
         return
-
     if method == "send" and db_get("send_token").strip():
         inv = await send_create_invoice(amt, f"Deposit ${amt:.2f} (ID {cb.from_user.id})")
         if not inv:
@@ -838,10 +844,7 @@ async def cb_dep_pay(cb: CallbackQuery, state: FSMContext):
 
     await state.update_data(pay_method=method)
     await state.set_state(DepositState.proof)
-    if method == "send":
-        txt = tr(lang, "send_man_msg", total=amt, manual=html.escape(db_get("send_manual")))
-    else:
-        txt = tr(lang, "crypto_msg", total=amt, addr=html.escape(db_get("crypto_addr")))
+    txt = tr(lang, "send_man_msg", total=amt, manual=html.escape(db_get("send_manual"))) if method == "send" else tr(lang, "crypto_msg", total=amt, addr=html.escape(db_get("crypto_addr")))
     await cb.message.edit_text(
         txt,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=tr(lang, "btn_cancel"), callback_data="main_menu")]]),
@@ -898,22 +901,20 @@ async def msg_dep_proof(message: Message, state: FSMContext, bot: Bot):
 
 
 async def notify_admins_dep(bot: Bot, did: int, user, amt: float, method: str, proof: str):
-    uname = f"@{user.username}" if user.username else "no_username"
-    safe_proof = html.escape(proof)
+    uname = f"@{user.username}" if user.username else "нет username"
+    txt = f"💰 <b>ПОПОЛНЕНИЕ #{did}</b>\n\n👤 {html.escape(uname)} (ID: <code>{user.id}</code>)\n💵 <b>${amt:.2f}</b> | {html.escape(METHOD_RU.get(method, method))}\n📝 <code>{html.escape(proof)}</code>"
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Зачислить", callback_data=f"a_ok_d:{did}"),
+        InlineKeyboardButton(text="❌ Отклонить", callback_data=f"a_no_d:{did}"),
+    ]])
     for aid in ADMIN_IDS:
-        al = db_lang(aid)
-        txt = f"💰 <b>NEW DEPOSIT #{did}</b>\n\n👤 {html.escape(uname)} (ID: <code>{user.id}</code>)\n💵 <b>${amt:.2f}</b> | {m_label(al, method)}\n📝 <code>{safe_proof}</code>"
-        kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="✅ Credit", callback_data=f"a_ok_d:{did}"),
-            InlineKeyboardButton(text="❌ Reject", callback_data=f"a_no_d:{did}"),
-        ]])
         try:
             await bot.send_message(aid, txt, reply_markup=kb)
         except Exception:
             pass
 
 
-# ---------- INFO & LANGUAGE ----------
+# ---------- ПРОЧИЕ РАЗДЕЛЫ БОТА ----------
 @router.callback_query(F.data == "balance")
 async def cb_balance(cb: CallbackQuery):
     u = db_get_user(cb.from_user.id)
@@ -940,8 +941,9 @@ async def cb_status(cb: CallbackQuery):
 async def cb_support(cb: CallbackQuery):
     lang = db_lang(cb.from_user.id)
     await cb.message.edit_text(
-        tr(lang, "sup_info", sup=SUPPORT_CONTACT),
+        tr(lang, "sup_info", sup=SUPPORT_CONTACT, site=SITE_URL),
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=tr(lang, "btn_back"), callback_data="main_menu")]]),
+        disable_web_page_preview=True,
     )
     await cb.answer()
 
@@ -978,16 +980,6 @@ async def cb_top_ref(cb: CallbackQuery):
     await cb.answer()
 
 
-@router.callback_query(F.data == "api_docs")
-async def cb_api(cb: CallbackQuery):
-    lang = db_lang(cb.from_user.id)
-    await cb.message.edit_text(
-        tr(lang, "api_info", sup=SUPPORT_CONTACT),
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=tr(lang, "btn_back"), callback_data="main_menu")]]),
-    )
-    await cb.answer()
-
-
 @router.callback_query(F.data == "lang")
 async def cb_lang(cb: CallbackQuery):
     lang = db_lang(cb.from_user.id)
@@ -1014,37 +1006,32 @@ async def cb_set_lang(cb: CallbackQuery, bot: Bot):
     await cb.answer(tr(nl, "lang_ok"))
 
 
-# ================= ADMIN PANEL (ID: 8273629569) =================
+# ================= АДМИН-ПАНЕЛЬ В TELEGRAM (ID: 8273629569, НА РУССКОМ) =================
 def is_admin(uid: int) -> bool:
     return uid in ADMIN_IDS
 
 
-def admin_kb(lang: str) -> InlineKeyboardMarkup:
+def admin_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=tr(lang, "adm_pend"), callback_data="a_pend")],
-        [InlineKeyboardButton(text=tr(lang, "adm_crypto"), callback_data="a_crypto"), InlineKeyboardButton(text=tr(lang, "adm_send"), callback_data="a_send")],
-        [InlineKeyboardButton(text=tr(lang, "adm_stock"), callback_data="a_stock"), InlineKeyboardButton(text=tr(lang, "adm_stats"), callback_data="a_stats")],
-        [InlineKeyboardButton(text=tr(lang, "adm_exp"), callback_data="a_exp")],
+        [InlineKeyboardButton(text="⏳ Ожидающие заказы (бот)", callback_data="a_pend")],
+        [InlineKeyboardButton(text="🌐 Веб-админка заказов/тикетов", url=f"{SITE_URL}/admin")],
+        [InlineKeyboardButton(text="📦 Сток", callback_data="a_stock"), InlineKeyboardButton(text="📊 Статистика", callback_data="a_stats")],
+        [InlineKeyboardButton(text="💳 Крипто-адреса", callback_data="a_crypto"), InlineKeyboardButton(text="🤖 @send", callback_data="a_send")],
+        [InlineKeyboardButton(text="📄 Выгрузить все коды (.txt)", callback_data="a_exp")],
     ])
 
 
 def send_settings_view() -> tuple[str, InlineKeyboardMarkup]:
     token = db_get("send_token").strip()
     manual = html.escape(db_get("send_manual"))
-    mode = f"🟢 Crypto Pay API (<code>{html.escape(token[:10])}...</code>)" if token else "🟡 Manual Mode"
+    mode = f"🟢 Crypto Pay API (<code>{html.escape(token[:10])}...</code>)" if token else "🟡 Ручной перевод"
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔑 Set Crypto Pay API Token", callback_data="a_send_tok")],
-        [InlineKeyboardButton(text="🗑 Clear API Token (use manual)", callback_data="a_send_clr")],
-        [InlineKeyboardButton(text="📝 Set Manual @send Text", callback_data="a_send_man")],
-        [InlineKeyboardButton(text="⬅️ Back", callback_data="a_menu")],
+        [InlineKeyboardButton(text="🔑 Указать Crypto Pay API Token", callback_data="a_send_tok")],
+        [InlineKeyboardButton(text="🗑 Сбросить токен (ручной режим)", callback_data="a_send_clr")],
+        [InlineKeyboardButton(text="📝 Текст для ручного перевода", callback_data="a_send_man")],
+        [InlineKeyboardButton(text="⬅️ В админку", callback_data="a_menu")],
     ])
-    text = (
-        f"🤖 <b>@send (CryptoBot) Settings</b>\n\n"
-        f"Mode: {mode}\n"
-        f"Manual text: <code>{manual}</code>\n\n"
-        f"Get API Token in @send → Crypto Pay → Create App."
-    )
-    return text, kb
+    return f"🤖 <b>Настройки @send</b>\n\nРежим: {mode}\nРучной текст: <code>{manual}</code>", kb
 
 
 @router.message(Command("admin"))
@@ -1052,8 +1039,7 @@ async def cmd_admin(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
     await state.clear()
-    lang = db_lang(message.from_user.id)
-    await message.answer(tr(lang, "adm_title"), reply_markup=admin_kb(lang))
+    await message.answer(f"🛠 <b>Админ-панель</b>\n🌐 Сайт: {SITE_URL}", reply_markup=admin_kb(), disable_web_page_preview=True)
 
 
 @router.callback_query(F.data == "a_menu")
@@ -1061,22 +1047,18 @@ async def cb_a_menu(cb: CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id):
         return
     await state.clear()
-    lang = db_lang(cb.from_user.id)
-    await cb.message.edit_text(tr(lang, "adm_title"), reply_markup=admin_kb(lang))
+    await cb.message.edit_text(f"🛠 <b>Админ-панель</b>\n🌐 Сайт: {SITE_URL}", reply_markup=admin_kb(), disable_web_page_preview=True)
     await cb.answer()
 
 
-# --- ADMIN: BIND CRYPTO ADDRESSES ---
 @router.callback_query(F.data == "a_crypto")
 async def cb_a_crypto(cb: CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id):
         return
     await state.set_state(AdminState.crypto_addr)
-    cur = html.escape(db_get("crypto_addr"))
     await cb.message.edit_text(
-        f"💳 <b>Current Crypto Addresses:</b>\n\n<code>{cur}</code>\n\n"
-        f"✏️ Send new addresses text in one message (e.g. USDT TRC20 / TON / BEP20):",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Back", callback_data="a_menu")]]),
+        f"💳 <b>Текущие адреса:</b>\n\n<code>{html.escape(db_get('crypto_addr'))}</code>\n\nОтправьте новые адреса одним сообщением:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="a_menu")]]),
     )
     await cb.answer()
 
@@ -1086,22 +1068,19 @@ async def msg_a_crypto(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
     val = (message.text or "").strip()
-    if not val:
-        return
-    db_set("crypto_addr", val)
+    if val:
+        db_set("crypto_addr", val)
     await state.clear()
-    lang = db_lang(message.from_user.id)
-    await message.answer(f"✅ <b>Crypto addresses updated!</b>\n\n<code>{html.escape(val)}</code>", reply_markup=admin_kb(lang))
+    await message.answer(f"✅ <b>Адреса обновлены!</b>\n\n<code>{html.escape(val)}</code>", reply_markup=admin_kb())
 
 
-# --- ADMIN: BIND @send (API TOKEN OR MANUAL) ---
 @router.callback_query(F.data == "a_send")
 async def cb_a_send(cb: CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id):
         return
     await state.clear()
-    text, kb = send_settings_view()
-    await cb.message.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
+    txt, kb = send_settings_view()
+    await cb.message.edit_text(txt, reply_markup=kb, disable_web_page_preview=True)
     await cb.answer()
 
 
@@ -1111,8 +1090,8 @@ async def cb_a_send_tok(cb: CallbackQuery, state: FSMContext):
         return
     await state.set_state(AdminState.send_token)
     await cb.message.edit_text(
-        "🔑 Send your <b>Crypto Pay API Token</b> from @send:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Back", callback_data="a_send")]]),
+        "🔑 Отправьте Crypto Pay API Token из @send:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="a_send")]]),
     )
     await cb.answer()
 
@@ -1121,10 +1100,9 @@ async def cb_a_send_tok(cb: CallbackQuery, state: FSMContext):
 async def msg_a_send_tok(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
-    tok = (message.text or "").strip()
-    db_set("send_token", tok)
+    db_set("send_token", (message.text or "").strip())
     await state.clear()
-    await message.answer("✅ <b>@send Crypto Pay API Token saved!</b>", reply_markup=admin_kb(db_lang(message.from_user.id)))
+    await message.answer("✅ <b>Токен @send сохранён!</b>", reply_markup=admin_kb())
 
 
 @router.callback_query(F.data == "a_send_clr")
@@ -1133,9 +1111,9 @@ async def cb_a_send_clr(cb: CallbackQuery, state: FSMContext):
         return
     await state.clear()
     db_set("send_token", "")
-    text, kb = send_settings_view()
-    await cb.message.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
-    await cb.answer("API Token cleared! Manual mode active.", show_alert=True)
+    txt, kb = send_settings_view()
+    await cb.message.edit_text(txt, reply_markup=kb, disable_web_page_preview=True)
+    await cb.answer("Токен сброшен, включён ручной режим.", show_alert=True)
 
 
 @router.callback_query(F.data == "a_send_man")
@@ -1144,8 +1122,8 @@ async def cb_a_send_man(cb: CallbackQuery, state: FSMContext):
         return
     await state.set_state(AdminState.send_manual)
     await cb.message.edit_text(
-        "📝 Send manual @send details (username or link):",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Back", callback_data="a_send")]]),
+        "📝 Отправьте реквизиты для ручного перевода @send:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="a_send")]]),
     )
     await cb.answer()
 
@@ -1156,33 +1134,31 @@ async def msg_a_send_man(message: Message, state: FSMContext):
         return
     db_set("send_manual", (message.text or "").strip())
     await state.clear()
-    await message.answer("✅ <b>Manual @send details saved!</b>", reply_markup=admin_kb(db_lang(message.from_user.id)))
+    await message.answer("✅ <b>Реквизиты обновлены!</b>", reply_markup=admin_kb())
 
 
-# --- ADMIN: ORDERS / DEPOSITS / STOCK / STATS / EXPORT ---
 @router.callback_query(F.data == "a_pend")
 async def cb_a_pend(cb: CallbackQuery):
     if not is_admin(cb.from_user.id):
         return
-    lang = db_lang(cb.from_user.id)
     with sqlite3.connect(DB_FILE) as conn:
         conn.row_factory = sqlite3.Row
         orders = conn.execute("SELECT * FROM orders WHERE status = 'pending' ORDER BY id DESC LIMIT 10").fetchall()
     if not orders:
         await cb.message.edit_text(
-            tr(lang, "adm_no_pend"),
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Back", callback_data="a_menu")]]),
+            "✅ Нет ожидающих заказов.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ В админку", callback_data="a_menu")]]),
         )
         await cb.answer()
         return
-    lines, btns = ["⏳ <b>Pending Orders:</b>\n"], []
+    lines, btns = ["⏳ <b>Ожидающие заказы:</b>\n"], []
     for o in orders:
-        lines.append(f"• <b>#{o['id']}</b> | <code>{o['user_id']}</code> | {o['qty']} pcs (${o['amount']:.2f}) | <code>{html.escape(o['payment_proof'])}</code>")
+        lines.append(f"• <b>#{o['id']}</b> | <code>{o['user_id']}</code> | {o['qty']} шт. (${o['amount']:.2f}) | <code>{html.escape(o['payment_proof'])}</code>")
         btns.append([
-            InlineKeyboardButton(text=f"✅ #{o['id']}", callback_data=f"a_ok_o:{o['id']}"),
-            InlineKeyboardButton(text=f"❌ #{o['id']}", callback_data=f"a_no_o:{o['id']}"),
+            InlineKeyboardButton(text=f"✅ Выдать #{o['id']}", callback_data=f"a_ok_o:{o['id']}"),
+            InlineKeyboardButton(text=f"❌ Отклонить #{o['id']}", callback_data=f"a_no_o:{o['id']}"),
         ])
-    btns.append([InlineKeyboardButton(text="⬅️ Back", callback_data="a_menu")])
+    btns.append([InlineKeyboardButton(text="⬅️ В админку", callback_data="a_menu")])
     await cb.message.edit_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=btns))
     await cb.answer()
 
@@ -1197,7 +1173,7 @@ async def cb_a_ok_ord(cb: CallbackQuery, bot: Bot):
         conn.row_factory = sqlite3.Row
         o = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
         if not o or o["status"] != "pending":
-            await cb.answer(tr(db_lang(cb.from_user.id), "adm_done"), show_alert=True)
+            await cb.answer("Уже обработано!", show_alert=True)
             return
         conn.execute("UPDATE orders SET status = 'approved' WHERE id = ?", (oid,))
         conn.execute("UPDATE users SET spent = spent + ? WHERE user_id = ?", (o["amount"], o["user_id"]))
@@ -1216,8 +1192,8 @@ async def cb_a_ok_ord(cb: CallbackQuery, bot: Bot):
 
     bl = db_lang(o["user_id"])
     try:
-        hdr = tr(bl, "ord_ok_user", oid=oid, title=ITEM_TITLE, cnt=len(codes))
-        await bot.send_message(o["user_id"], f"{hdr}<pre>{ctext}</pre>" if len(codes) <= 80 else f"{hdr}{tr(bl, 'in_file')}")
+        hdr = tr(bl, "ord_ok_user", oid=oid, title=ITEM_TITLE, cnt=len(codes), site=SITE_URL)
+        await bot.send_message(o["user_id"], f"{hdr}<pre>{ctext}</pre>" if len(codes) <= 80 else f"{hdr}{tr(bl, 'in_file')}", disable_web_page_preview=True)
         await bot.send_document(o["user_id"], BufferedInputFile(ctext.encode(), filename=f"codes_order_{oid}.txt"), caption=f"📄 Order #{oid}")
     except Exception as e:
         logging.error(f"Send codes error: {e}")
@@ -1228,9 +1204,9 @@ async def cb_a_ok_ord(cb: CallbackQuery, bot: Bot):
         except Exception:
             pass
 
-    extra = f"\n🎁 1% bonus to <code>{ref_id}</code>: <b>${ref_bonus:.2f}</b>" if ref_id and ref_bonus > 0 else ""
-    await cb.message.edit_text(f"✅ <b>Order #{oid} approved!</b>\nSent <b>{len(codes)} codes</b> to <code>{o['user_id']}</code>.{extra}")
-    await cb.answer("Done!")
+    extra = f"\n🎁 1% реф. бонус <code>{ref_id}</code>: <b>${ref_bonus:.2f}</b>" if ref_id and ref_bonus > 0 else ""
+    await cb.message.edit_text(f"✅ <b>Заказ #{oid} одобрен!</b>\nВыдано <b>{len(codes)} кодов</b> юзеру <code>{o['user_id']}</code>.{extra}")
+    await cb.answer("Коды выданы!")
 
 
 @router.callback_query(F.data.startswith("a_no_o:"))
@@ -1242,7 +1218,7 @@ async def cb_a_no_ord(cb: CallbackQuery, bot: Bot):
         conn.row_factory = sqlite3.Row
         o = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
         if not o or o["status"] != "pending":
-            await cb.answer("Already processed!", show_alert=True)
+            await cb.answer("Уже обработано!", show_alert=True)
             return
         conn.execute("UPDATE orders SET status = 'rejected' WHERE id = ?", (oid,))
         if o["pay_method"] == "balance":
@@ -1252,7 +1228,7 @@ async def cb_a_no_ord(cb: CallbackQuery, bot: Bot):
         await bot.send_message(o["user_id"], tr(db_lang(o["user_id"]), "ord_no_user", oid=oid, sup=SUPPORT_CONTACT))
     except Exception:
         pass
-    await cb.message.edit_text(f"❌ Order #{oid} rejected.")
+    await cb.message.edit_text(f"❌ Заказ #{oid} отклонён.")
     await cb.answer()
 
 
@@ -1265,7 +1241,7 @@ async def cb_a_ok_dep(cb: CallbackQuery, bot: Bot):
         conn.row_factory = sqlite3.Row
         d = conn.execute("SELECT * FROM deposits WHERE id = ?", (did,)).fetchone()
         if not d or d["status"] != "pending":
-            await cb.answer("Already processed!", show_alert=True)
+            await cb.answer("Уже обработано!", show_alert=True)
             return
         conn.execute("UPDATE deposits SET status = 'approved' WHERE id = ?", (did,))
         conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (d["amount"], d["user_id"]))
@@ -1274,7 +1250,7 @@ async def cb_a_ok_dep(cb: CallbackQuery, bot: Bot):
         await bot.send_message(d["user_id"], tr(db_lang(d["user_id"]), "dep_ok_user", amt=d["amount"], did=did))
     except Exception:
         pass
-    await cb.message.edit_text(f"✅ Deposit #{did} (${d['amount']:.2f}) credited.")
+    await cb.message.edit_text(f"✅ Пополнение #{did} (${d['amount']:.2f}) зачислено.")
     await cb.answer()
 
 
@@ -1287,7 +1263,7 @@ async def cb_a_no_dep(cb: CallbackQuery, bot: Bot):
         conn.row_factory = sqlite3.Row
         d = conn.execute("SELECT * FROM deposits WHERE id = ?", (did,)).fetchone()
         if not d or d["status"] != "pending":
-            await cb.answer("Already processed!", show_alert=True)
+            await cb.answer("Уже обработано!", show_alert=True)
             return
         conn.execute("UPDATE deposits SET status = 'rejected' WHERE id = ?", (did,))
         conn.commit()
@@ -1295,7 +1271,7 @@ async def cb_a_no_dep(cb: CallbackQuery, bot: Bot):
         await bot.send_message(d["user_id"], tr(db_lang(d["user_id"]), "dep_no_user", did=did))
     except Exception:
         pass
-    await cb.message.edit_text(f"❌ Deposit #{did} rejected.")
+    await cb.message.edit_text(f"❌ Пополнение #{did} отклонено.")
     await cb.answer()
 
 
@@ -1309,11 +1285,17 @@ async def cb_a_stats(cb: CallbackQuery):
         rev = conn.execute("SELECT COALESCE(SUM(amount), 0) FROM orders WHERE status = 'approved'").fetchone()[0]
         ref = conn.execute("SELECT COALESCE(SUM(ref_earned), 0) FROM users").fetchone()[0]
         p = conn.execute("SELECT COUNT(*) FROM orders WHERE status = 'pending'").fetchone()[0]
+        wt = conn.execute("SELECT COUNT(*) FROM order_tickets WHERE status = 'in_progress'").fetchone()[0]
+        st = conn.execute("SELECT COUNT(*) FROM support_tickets WHERE status = 'open'").fetchone()[0]
     await cb.message.edit_text(
-        f"📊 <b>Statistics</b>\n\n👥 Users: <b>{u}</b>\n⏳ Pending: <b>{p}</b>\n🔑 Codes: <b>{c}</b>\n"
-        f"💵 Revenue: <b>${rev:.2f}</b>\n🎁 1% Ref paid: <b>${ref:.2f}</b>\n"
-        f"📦 Stock: <b>{db_get_int('stock')}</b> | 📈 Sold: <b>{db_get_int('sold')}</b>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Back", callback_data="a_menu")]]),
+        f"📊 <b>Статистика</b>\n\n"
+        f"👥 Пользователей: <b>{u}</b>\n"
+        f"⏳ Ожидают оплаты (бот): <b>{p}</b>\n"
+        f"🌐 В работе на сайте: <b>{wt}</b> | Тикетов поддержки: <b>{st}</b>\n"
+        f"🔑 Выдано кодов: <b>{c}</b>\n"
+        f"💵 Выручка: <b>${rev:.2f}</b> | 🎁 Реф. (1%): <b>${ref:.2f}</b>\n"
+        f"📦 Сток: <b>{db_get_int('stock')}</b> | 📈 Продано: <b>{db_get_int('sold')}</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ В админку", callback_data="a_menu")]]),
     )
     await cb.answer()
 
@@ -1324,8 +1306,8 @@ async def cb_a_stock(cb: CallbackQuery, state: FSMContext):
         return
     await state.set_state(AdminState.stock)
     await cb.message.edit_text(
-        f"📦 Current Stock: <b>{db_get_int('stock')}</b>\nSend new stock integer:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Back", callback_data="a_menu")]]),
+        f"📦 Текущий сток: <b>{db_get_int('stock')}</b>\nОтправьте новое число:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="a_menu")]]),
     )
     await cb.answer()
 
@@ -1335,11 +1317,11 @@ async def msg_a_stock(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
     if not (message.text or "").strip().isdigit():
-        await message.answer("❌ Send an integer:")
+        await message.answer("❌ Отправьте целое число:")
         return
     db_set("stock", message.text.strip())
     await state.clear()
-    await message.answer(f"✅ Stock updated: <b>{message.text.strip()}</b>", reply_markup=admin_kb(db_lang(message.from_user.id)))
+    await message.answer(f"✅ Сток обновлён: <b>{message.text.strip()}</b>", reply_markup=admin_kb())
 
 
 @router.callback_query(F.data == "a_exp")
@@ -1347,32 +1329,593 @@ async def cb_a_exp(cb: CallbackQuery):
     if not is_admin(cb.from_user.id):
         return
     with sqlite3.connect(DB_FILE) as conn:
-        rows = conn.execute("SELECT created_at, order_id, user_id, code FROM issued_codes ORDER BY id DESC").fetchall()
+        rows = conn.execute("SELECT created_at, order_id, user_id, code, claimed FROM issued_codes ORDER BY id DESC").fetchall()
     if not rows:
-        await cb.answer("No codes yet.", show_alert=True)
+        await cb.answer("Кодов ещё нет.", show_alert=True)
         return
-    txt = "\n".join(f"{r[0]} | order #{r[1]} | user={r[2]} | {r[3]}" for r in rows)
-    await cb.message.answer_document(BufferedInputFile(txt.encode(), filename="all_issued_codes.txt"), caption=f"📄 Total: {len(rows)}")
+    txt = "\n".join(f"{r[0]} | order #{r[1]} | user={r[2]} | {'CLAIMED' if r[4] else 'FREE'} | {r[3]}" for r in rows)
+    await cb.message.answer_document(BufferedInputFile(txt.encode(), filename="all_issued_codes.txt"), caption=f"📄 Всего: {len(rows)}")
     await cb.answer()
 
 
-# ================= RENDER HEALTH SERVER & RUN =================
-async def start_health_server():
+# ================= ВСТРОЕННЫЙ САЙТ (AIOHTTP) =================
+def calc_eta(created_ts: int, status: str) -> dict:
+    if status == "completed":
+        return {"label": "Выполнен", "min_h": 0, "max_h": 0, "next_step_min": 0}
+    if status == "cancelled":
+        return {"label": "Отменён", "min_h": 0, "max_h": 0, "next_step_min": 0}
+    elapsed = max(0, int(time.time()) - created_ts)
+    step_sec = STEP_HOURS * 3600
+    steps = elapsed // step_sec
+    rem_min = max(0, SLA_MIN_HOURS - steps * STEP_HOURS)
+    rem_max = max(0, SLA_MAX_HOURS - steps * STEP_HOURS)
+    next_min = max(1, (step_sec - (elapsed % step_sec)) // 60)
+    if rem_min > 0:
+        label = f"~{rem_min}–{rem_max} ч."
+    elif rem_max > 0:
+        label = f"до {rem_max} ч. (финальная обработка)"
+    else:
+        label = "Завершается оператором"
+    return {"label": label, "min_h": rem_min, "max_h": rem_max, "next_step_min": next_min}
+
+
+def fmt_dt(ts: int) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def web_check_admin(request: web.Request) -> bool:
+    return request.headers.get("X-Admin-Token", "") in ADMIN_SESSIONS
+
+
+async def read_json(request: web.Request) -> dict:
+    try:
+        return await request.json()
+    except Exception:
+        return {}
+
+
+async def w_api_verify(request: web.Request) -> web.Response:
+    data = await read_json(request)
+    token = (data.get("token") or "").strip()
+    if not token.startswith(CODE_PREFIX):
+        return web.json_response({"ok": False, "detail": f"Токен должен начинаться с {CODE_PREFIX} (пример: {CODE_EXAMPLE})"})
+    with sqlite3.connect(DB_FILE) as conn:
+        row = conn.execute("SELECT order_id, claimed FROM issued_codes WHERE code = ?", (token,)).fetchone()
+    if not row:
+        return web.json_response({"ok": False, "detail": "Токен не найден"})
+    if row[1]:
+        return web.json_response({"ok": False, "detail": "Токен уже использован"})
+    return web.json_response({"ok": True})
+
+
+async def w_api_create_order(request: web.Request) -> web.Response:
+    data = await read_json(request)
+    if not data.get("consent"):
+        return web.json_response({"ok": False, "detail": "Необходимо согласие с политикой конфиденциальности"}, status=400)
+    token = (data.get("token") or "").strip()
+    contact = (data.get("contact") or "").strip()
+    details = (data.get("details") or "").strip()
+    if not token.startswith(CODE_PREFIX) or len(contact) < 2:
+        return web.json_response({"ok": False, "detail": "Проверьте claim-токен и контакт для связи"}, status=400)
+
+    now = int(time.time())
+    public_id = "ORD-" + secrets.token_hex(4).upper()
+    with sqlite3.connect(DB_FILE) as conn:
+        cur = conn.execute("UPDATE issued_codes SET claimed = 1 WHERE code = ? AND claimed = 0", (token,))
+        if cur.rowcount == 0:
+            return web.json_response({"ok": False, "detail": "Токен недействителен или уже активирован"}, status=409)
+        conn.execute(
+            """INSERT INTO order_tickets
+               (public_id, claim_token, contact, details, consent_at, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 'in_progress', ?, ?)""",
+            (public_id, token, contact, details, now, now, now),
+        )
+        conn.commit()
+
+    await ping_admins(
+        f"🌐 <b>НОВЫЙ ТИКЕТ ЗАКАЗА С САЙТА: {public_id}</b>\n"
+        f"🔑 Токен: <code>{html.escape(token)}</code>\n"
+        f"👤 Контакт: <code>{html.escape(contact)}</code>\n"
+        f"📝 Комментарий: {html.escape(details or '—')}\n"
+        f"🛠 Веб-админка: {SITE_URL}/admin"
+    )
+    return web.json_response({"ok": True, "public_id": public_id, "eta": calc_eta(now, "in_progress")})
+
+
+async def w_api_track_order(request: web.Request) -> web.Response:
+    q = request.match_info["query"].strip()
+    with sqlite3.connect(DB_FILE) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM order_tickets WHERE public_id = ? OR claim_token = ?", (q, q)).fetchone()
+    if not row:
+        return web.json_response({"ok": False, "detail": "Заказ не найден"}, status=404)
+    return web.json_response({
+        "public_id": row["public_id"],
+        "status": row["status"],
+        "contact": row["contact"],
+        "operator_note": row["operator_note"],
+        "created_at": fmt_dt(row["created_at"]),
+        "eta": calc_eta(row["created_at"], row["status"]),
+    })
+
+
+async def w_api_create_support(request: web.Request) -> web.Response:
+    data = await read_json(request)
+    if not data.get("consent"):
+        return web.json_response({"ok": False, "detail": "Необходимо согласие на обработку данных"}, status=400)
+    subject = (data.get("subject") or "").strip()
+    body = (data.get("message") or "").strip()
+    contact = (data.get("contact") or "").strip()
+    order_ref = (data.get("order_ref") or "").strip()
+    if len(subject) < 2 or len(body) < 2:
+        return web.json_response({"ok": False, "detail": "Заполните тему и текст обращения"}, status=400)
+
+    now = int(time.time())
+    public_id = "SUP-" + secrets.token_hex(3).upper()
+    with sqlite3.connect(DB_FILE) as conn:
+        tid = conn.execute(
+            "INSERT INTO support_tickets (public_id, order_ref, contact, subject, status, created_at) VALUES (?, ?, ?, ?, 'open', ?)",
+            (public_id, order_ref, contact, subject, now),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO support_messages (ticket_id, sender, body, created_at) VALUES (?, 'user', ?, ?)",
+            (tid, body, now),
+        )
+        conn.commit()
+
+    await ping_admins(
+        f"💬 <b>НОВЫЙ ТИКЕТ ПОДДЕРЖКИ: {public_id}</b>\n"
+        f"📌 Тема: {html.escape(subject)}\n"
+        f"👤 Контакт: <code>{html.escape(contact)}</code>\n"
+        f"📝 {html.escape(body)}\n"
+        f"🛠 Ответить: {SITE_URL}/admin"
+    )
+    return web.json_response({"ok": True, "public_id": public_id})
+
+
+async def w_api_get_support(request: web.Request) -> web.Response:
+    pid = request.match_info["public_id"].strip()
+    with sqlite3.connect(DB_FILE) as conn:
+        conn.row_factory = sqlite3.Row
+        t = conn.execute("SELECT * FROM support_tickets WHERE public_id = ?", (pid,)).fetchone()
+        if not t:
+            return web.json_response({"ok": False, "detail": "Тикет не найден"}, status=404)
+        msgs = conn.execute("SELECT sender, body, created_at FROM support_messages WHERE ticket_id = ? ORDER BY id ASC", (t["id"],)).fetchall()
+    return web.json_response({
+        "public_id": t["public_id"],
+        "order_ref": t["order_ref"],
+        "subject": t["subject"],
+        "status": t["status"],
+        "messages": [{"sender": m["sender"], "body": m["body"], "at": fmt_dt(m["created_at"])} for m in msgs],
+    })
+
+
+async def w_api_user_reply(request: web.Request) -> web.Response:
+    pid = request.match_info["public_id"].strip()
+    body = ((await read_json(request)).get("message") or "").strip()
+    if not body:
+        return web.json_response({"ok": False, "detail": "Пустое сообщение"}, status=400)
+    with sqlite3.connect(DB_FILE) as conn:
+        t = conn.execute("SELECT id FROM support_tickets WHERE public_id = ?", (pid,)).fetchone()
+        if not t:
+            return web.json_response({"ok": False, "detail": "Тикет не найден"}, status=404)
+        conn.execute("INSERT INTO support_messages (ticket_id, sender, body, created_at) VALUES (?, 'user', ?, ?)", (t[0], body, int(time.time())))
+        conn.execute("UPDATE support_tickets SET status = 'open' WHERE id = ?", (t[0],))
+        conn.commit()
+    await ping_admins(f"💬 Новый ответ клиента в тикете <b>{html.escape(pid)}</b>:\n{html.escape(body)}\n🛠 {SITE_URL}/admin")
+    return web.json_response({"ok": True})
+
+
+async def w_api_admin_login(request: web.Request) -> web.Response:
+    pwd = (await read_json(request)).get("password") or ""
+    if not hmac.compare_digest(pwd, ADMIN_PASSWORD):
+        return web.json_response({"ok": False, "detail": "Неверный пароль"}, status=403)
+    tok = secrets.token_urlsafe(32)
+    ADMIN_SESSIONS.add(tok)
+    return web.json_response({"ok": True, "token": tok})
+
+
+async def w_api_admin_data(request: web.Request) -> web.Response:
+    if not web_check_admin(request):
+        return web.json_response({"ok": False, "detail": "Требуется авторизация"}, status=401)
+    with sqlite3.connect(DB_FILE) as conn:
+        conn.row_factory = sqlite3.Row
+        orders = conn.execute("SELECT * FROM order_tickets ORDER BY id DESC LIMIT 100").fetchall()
+        tickets = conn.execute("SELECT * FROM support_tickets ORDER BY id DESC LIMIT 100").fetchall()
+        out_orders = [{
+            "public_id": o["public_id"],
+            "claim_token": o["claim_token"],
+            "contact": o["contact"],
+            "details": o["details"],
+            "status": o["status"],
+            "operator_note": o["operator_note"],
+            "created_at": fmt_dt(o["created_at"]),
+            "eta": calc_eta(o["created_at"], o["status"]),
+        } for o in orders]
+        out_tickets = []
+        for t in tickets:
+            msgs = conn.execute("SELECT sender, body, created_at FROM support_messages WHERE ticket_id = ? ORDER BY id ASC", (t["id"],)).fetchall()
+            out_tickets.append({
+                "public_id": t["public_id"],
+                "order_ref": t["order_ref"],
+                "contact": t["contact"],
+                "subject": t["subject"],
+                "status": t["status"],
+                "messages": [{"sender": m["sender"], "body": m["body"], "at": fmt_dt(m["created_at"])} for m in msgs],
+            })
+    return web.json_response({"orders": out_orders, "tickets": out_tickets})
+
+
+async def w_api_admin_update_order(request: web.Request) -> web.Response:
+    if not web_check_admin(request):
+        return web.json_response({"ok": False, "detail": "Unauthorized"}, status=401)
+    pid = request.match_info["public_id"].strip()
+    data = await read_json(request)
+    status = data.get("status", "")
+    if status not in ("in_progress", "completed", "cancelled"):
+        return web.json_response({"ok": False, "detail": "Неверный статус"}, status=400)
+    with sqlite3.connect(DB_FILE) as conn:
+        conn.execute(
+            "UPDATE order_tickets SET status = ?, operator_note = ?, updated_at = ? WHERE public_id = ?",
+            (status, (data.get("operator_note") or "").strip(), int(time.time()), pid),
+        )
+        conn.commit()
+    return web.json_response({"ok": True})
+
+
+async def w_api_admin_reply(request: web.Request) -> web.Response:
+    if not web_check_admin(request):
+        return web.json_response({"ok": False, "detail": "Unauthorized"}, status=401)
+    pid = request.match_info["public_id"].strip()
+    body = ((await read_json(request)).get("message") or "").strip()
+    if not body:
+        return web.json_response({"ok": False, "detail": "Пустой ответ"}, status=400)
+    with sqlite3.connect(DB_FILE) as conn:
+        t = conn.execute("SELECT id FROM support_tickets WHERE public_id = ?", (pid,)).fetchone()
+        if not t:
+            return web.json_response({"ok": False, "detail": "Тикет не найден"}, status=404)
+        conn.execute("INSERT INTO support_messages (ticket_id, sender, body, created_at) VALUES (?, 'operator', ?, ?)", (t[0], body, int(time.time())))
+        conn.execute("UPDATE support_tickets SET status = 'answered' WHERE id = ?", (t[0],))
+        conn.commit()
+    return web.json_response({"ok": True})
+
+
+# ================= HTML СТРАНИЦЫ =================
+BASE_CSS = r"""<style>
+  :root { --bg:#0b0f14; --card:#121821; --inp:#0d1219; --brd:#222c3a; --acc:#10b981; --txt:#e5e7eb; --mut:#9ca3af; }
+  * { box-sizing:border-box; font-family:Inter,system-ui,sans-serif; }
+  body { margin:0; background:var(--bg); color:var(--txt); min-height:100vh; }
+  .wrap { max-width:860px; margin:0 auto; padding:24px 16px 60px; }
+  .top { display:flex; justify-content:space-between; align-items:center; margin-bottom:24px; border-bottom:1px solid var(--brd); padding-bottom:14px; flex-wrap:wrap; gap:10px; }
+  .brand { font-weight:700; font-size:18px; display:flex; align-items:center; gap:10px; }
+  .badge { background:#10b98122; color:var(--acc); border:1px solid #10b98155; padding:4px 10px; border-radius:99px; font-size:12px; }
+  .tabs { display:flex; gap:8px; background:var(--inp); padding:6px; border-radius:12px; border:1px solid var(--brd); margin-bottom:18px; }
+  .tab { flex:1; text-align:center; padding:10px; border-radius:8px; cursor:pointer; color:var(--mut); font-weight:600; border:none; background:transparent; }
+  .tab.active { background:#1c2533; color:#fff; }
+  .card { background:var(--card); border:1px solid var(--brd); border-radius:14px; padding:20px; margin-bottom:16px; }
+  label { display:block; font-size:13px; color:var(--mut); margin:12px 0 6px; }
+  input, textarea, select { width:100%; background:var(--inp); border:1px solid var(--brd); color:#fff; padding:11px 12px; border-radius:9px; font-size:14px; }
+  .row { display:flex; gap:10px; }
+  .btn { background:var(--acc); color:#04120c; font-weight:700; border:none; padding:11px 18px; border-radius:9px; cursor:pointer; font-size:14px; white-space:nowrap; }
+  .btn.sec { background:#1f2937; color:#fff; }
+  .note { font-size:13px; color:var(--mut); margin-top:8px; }
+  .msg { padding:12px; border-radius:9px; margin-top:12px; font-size:14px; }
+  .ok { background:#10b98122; border:1px solid #10b98166; color:#a7f3d0; }
+  .err { background:#ef444422; border:1px solid #ef444466; color:#fecaca; }
+  .chk { display:flex; align-items:flex-start; gap:8px; margin-top:14px; font-size:13px; color:var(--mut); }
+  .chk input { width:auto; margin-top:2px; }
+  .eta-box { background:#0e1b18; border:1px solid #10b98155; padding:16px; border-radius:10px; margin:12px 0; }
+  .eta-val { font-size:24px; font-weight:800; color:var(--acc); }
+  .chat-msg { padding:10px 12px; border-radius:8px; margin:8px 0; background:var(--inp); border:1px solid var(--brd); }
+  .chat-msg.op { border-color:#10b98166; background:#0d1f1a; }
+  a { color:var(--acc); text-decoration:none; }
+  footer { margin-top:32px; text-align:center; font-size:13px; color:var(--mut); display:flex; justify-content:center; gap:18px; flex-wrap:wrap; }
+</style>"""
+
+HTML_INDEX = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Портал оформления заказов</title>__CSS__</head><body>
+<div class="wrap">
+  <div class="top">
+    <div class="brand"><span class="badge">G3</span> Портал оформления заказов</div>
+    <div class="badge">● Ручная обработка · ~30–37 ч.</div>
+  </div>
+  <div class="tabs">
+    <button class="tab active" onclick="showTab('claim', this)">Оформить заказ</button>
+    <button class="tab" onclick="showTab('track', this)">Статус и время</button>
+    <button class="tab" onclick="showTab('support', this)">Поддержка</button>
+  </div>
+
+  <div id="tab-claim" class="card">
+    <h2 style="margin-top:0">Активация заказа по Claim-токену</h2>
+    <p class="note">Введите одноразовый токен формата <b>__EXAMPLE__</b>, полученный в Telegram-боте. Заказы выполняются оператором вручную; ориентировочный срок — <b>30–37 часов</b>.</p>
+    <label>Claim-токен (G3-...)</label>
+    <div class="row">
+      <input id="c-token" placeholder="__EXAMPLE__">
+      <button class="btn sec" type="button" onclick="verifyToken()">Проверить</button>
+    </div>
+    <div id="verify-res"></div>
+    <label>Контакт для связи (Telegram @username или Email)</label>
+    <input id="c-contact" placeholder="@username или email@example.com">
+    <label>Комментарий к заказу (не вводите пароли и 2FA-коды)</label>
+    <textarea id="c-details" rows="3" placeholder="Дополнительные пожелания по выполнению заказа..."></textarea>
+    <label class="chk">
+      <input type="checkbox" id="c-consent">
+      <span>Я соглашаюсь с <a href="/privacy" target="_blank">Политикой конфиденциальности</a> и <a href="/terms" target="_blank">Условиями использования</a>.</span>
+    </label>
+    <div style="margin-top:16px"><button class="btn" onclick="submitOrder()">Создать тикет заказа</button></div>
+    <div id="order-res"></div>
+  </div>
+
+  <div id="tab-track" class="card" style="display:none">
+    <h2 style="margin-top:0">Отслеживание заказа</h2>
+    <label>Номер заказа (ORD-...) или Claim-токен (G3-...)</label>
+    <div class="row">
+      <input id="t-query" placeholder="ORD-XXXXXXXX или __EXAMPLE__">
+      <button class="btn" onclick="trackOrder()">Проверить</button>
+    </div>
+    <div id="track-res"></div>
+  </div>
+
+  <div id="tab-support" class="card" style="display:none">
+    <h2 style="margin-top:0">Тикет-система поддержки</h2>
+    <div class="row" style="margin-bottom:14px">
+      <input id="s-lookup" placeholder="Уже есть тикет? Введите SUP-XXXXXX">
+      <button class="btn sec" onclick="loadTicket()">Открыть</button>
+    </div>
+    <div id="s-thread"></div>
+    <hr style="border:0;border-top:1px solid var(--brd);margin:18px 0">
+    <h3 style="margin:0 0 8px">Новое обращение</h3>
+    <label>Номер заказа / токен (если есть)</label>
+    <input id="s-order" placeholder="ORD-XXXXXXXX">
+    <label>Контакт для связи</label>
+    <input id="s-contact" placeholder="@username или email">
+    <label>Тема</label>
+    <input id="s-subject" placeholder="Вопрос по заказу">
+    <label>Сообщение</label>
+    <textarea id="s-msg" rows="3"></textarea>
+    <label class="chk">
+      <input type="checkbox" id="s-consent">
+      <span>Согласен с <a href="/privacy" target="_blank">Политикой конфиденциальности</a></span>
+    </label>
+    <div style="margin-top:14px"><button class="btn" onclick="createTicket()">Отправить тикет</button></div>
+    <div id="s-res"></div>
+  </div>
+
+  <footer>
+    <a href="/privacy">Политика конфиденциальности</a>
+    <a href="/terms">Пользовательское соглашение</a>
+    <a href="/admin">Вход для оператора</a>
+  </footer>
+</div>
+<script>
+const esc = s => String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let CURRENT_TICKET_ID = '';
+function showTab(name, el) {
+  ['claim','track','support'].forEach(t => document.getElementById('tab-'+t).style.display = t===name?'block':'none');
+  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+  el.classList.add('active');
+}
+async function verifyToken() {
+  const token = document.getElementById('c-token').value.trim();
+  const box = document.getElementById('verify-res');
+  box.innerHTML = '<div class="note">Проверка токена...</div>';
+  const r = await fetch('/api/verify', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({token})});
+  const d = await r.json();
+  box.innerHTML = d.ok ? '<div class="msg ok">✅ Токен действителен и готов к активации.</div>' : '<div class="msg err">❌ ' + esc(d.detail) + '</div>';
+}
+async function submitOrder() {
+  const box = document.getElementById('order-res');
+  const payload = {
+    token: document.getElementById('c-token').value.trim(),
+    contact: document.getElementById('c-contact').value.trim(),
+    details: document.getElementById('c-details').value.trim(),
+    consent: document.getElementById('c-consent').checked,
+  };
+  const r = await fetch('/api/orders', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+  const d = await r.json();
+  if (r.ok && d.ok) {
+    box.innerHTML = '<div class="msg ok">✅ Заказ создан: <b>' + esc(d.public_id) + '</b><br>Ожидаемое время: <b>' + esc(d.eta.label) + '</b><br>Сохраните номер заказа для отслеживания.</div>';
+    document.getElementById('t-query').value = d.public_id;
+  } else {
+    box.innerHTML = '<div class="msg err">❌ ' + esc(d.detail || 'Ошибка') + '</div>';
+  }
+}
+async function trackOrder() {
+  const q = document.getElementById('t-query').value.trim();
+  const box = document.getElementById('track-res');
+  if (!q) return;
+  const r = await fetch('/api/orders/' + encodeURIComponent(q));
+  const d = await r.json();
+  if (!r.ok) { box.innerHTML = '<div class="msg err">❌ ' + esc(d.detail) + '</div>'; return; }
+  const stMap = {in_progress:'В работе у оператора', completed:'Выполнен', cancelled:'Отменён'};
+  let etaHtml = '';
+  if (d.status === 'in_progress') {
+    etaHtml = '<div class="eta-box"><div class="note" style="margin:0">Ориентировочное время ожидания</div><div class="eta-val">' + esc(d.eta.label) + '</div><div class="note">Обновляется каждые 2 часа (следующий шаг через ~' + d.eta.next_step_min + ' мин.)</div></div>';
+  }
+  box.innerHTML = '<div class="msg ok"><b>Заказ:</b> ' + esc(d.public_id) + '<br><b>Статус:</b> ' + esc(stMap[d.status]||d.status) + '<br><b>Создан:</b> ' + esc(d.created_at) + (d.operator_note ? '<br><b>Ответ оператора:</b> ' + esc(d.operator_note) : '') + '</div>' + etaHtml;
+}
+async function createTicket() {
+  const box = document.getElementById('s-res');
+  const payload = {
+    order_ref: document.getElementById('s-order').value.trim(),
+    contact: document.getElementById('s-contact').value.trim(),
+    subject: document.getElementById('s-subject').value.trim(),
+    message: document.getElementById('s-msg').value.trim(),
+    consent: document.getElementById('s-consent').checked,
+  };
+  const r = await fetch('/api/support', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+  const d = await r.json();
+  if (r.ok && d.ok) {
+    box.innerHTML = '<div class="msg ok">✅ Тикет создан: <b>' + esc(d.public_id) + '</b></div>';
+    document.getElementById('s-lookup').value = d.public_id;
+    loadTicket();
+  } else {
+    box.innerHTML = '<div class="msg err">❌ ' + esc(d.detail) + '</div>';
+  }
+}
+async function loadTicket() {
+  const id = document.getElementById('s-lookup').value.trim();
+  const box = document.getElementById('s-thread');
+  if (!id) return;
+  const r = await fetch('/api/support/' + encodeURIComponent(id));
+  const d = await r.json();
+  if (!r.ok) { box.innerHTML = '<div class="msg err">❌ ' + esc(d.detail) + '</div>'; return; }
+  CURRENT_TICKET_ID = d.public_id;
+  let h = '<div class="note"><b>' + esc(d.public_id) + '</b> — ' + esc(d.subject) + ' (' + esc(d.status) + ')</div>';
+  d.messages.forEach(m => {
+    h += '<div class="chat-msg ' + (m.sender==='operator'?'op':'') + '"><b>' + (m.sender==='operator'?'Оператор':'Вы') + '</b> <span class="note">' + esc(m.at) + '</span><div>' + esc(m.body) + '</div></div>';
+  });
+  h += '<div class="row" style="margin-top:8px"><input id="s-reply" placeholder="Дополнить тикет..."><button class="btn sec" onclick="replyTicket()">Отправить</button></div>';
+  box.innerHTML = h;
+}
+async function replyTicket() {
+  const msg = document.getElementById('s-reply').value.trim();
+  if (!msg || !CURRENT_TICKET_ID) return;
+  await fetch('/api/support/' + encodeURIComponent(CURRENT_TICKET_ID) + '/reply', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({message:msg})});
+  loadTicket();
+}
+</script></body></html>""".replace("__CSS__", BASE_CSS).replace("__EXAMPLE__", CODE_EXAMPLE)
+
+HTML_ADMIN = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Админка оператора</title>__CSS__</head><body>
+<div class="wrap">
+  <div class="top">
+    <div class="brand">🛠 Панель оператора</div>
+    <a href="/">← На сайт</a>
+  </div>
+  <div id="login-box" class="card">
+    <label>Пароль оператора (ADMIN_PASSWORD)</label>
+    <div class="row">
+      <input id="adm-pass" type="password" placeholder="Введите пароль">
+      <button class="btn" onclick="admLogin()">Войти</button>
+    </div>
+    <div id="adm-err"></div>
+  </div>
+  <div id="adm-panel" style="display:none">
+    <div class="row" style="margin-bottom:14px"><button class="btn sec" onclick="loadAdmin()">🔄 Обновить данные</button></div>
+    <h3>Заказы с сайта</h3>
+    <div id="adm-orders"></div>
+    <h3>Тикеты поддержки</h3>
+    <div id="adm-tickets"></div>
+  </div>
+</div>
+<script>
+const esc = s => String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let TOKEN = sessionStorage.getItem('adm_tok') || '';
+if (TOKEN) loadAdmin();
+async function admLogin() {
+  const r = await fetch('/api/admin/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({password:document.getElementById('adm-pass').value})});
+  const d = await r.json();
+  if (r.ok && d.ok) { TOKEN = d.token; sessionStorage.setItem('adm_tok', TOKEN); loadAdmin(); }
+  else document.getElementById('adm-err').innerHTML = '<div class="msg err">' + esc(d.detail) + '</div>';
+}
+async function loadAdmin() {
+  const r = await fetch('/api/admin/data', {headers:{'X-Admin-Token':TOKEN}});
+  if (!r.ok) { sessionStorage.removeItem('adm_tok'); return; }
+  const d = await r.json();
+  document.getElementById('login-box').style.display = 'none';
+  document.getElementById('adm-panel').style.display = 'block';
+  document.getElementById('adm-orders').innerHTML = d.orders.map(o => `
+    <div class="card">
+      <b>${esc(o.public_id)}</b> · <code>${esc(o.claim_token)}</code> · <span class="badge">${esc(o.eta.label)}</span>
+      <div class="note">Контакт: ${esc(o.contact)} | Создан: ${esc(o.created_at)}</div>
+      <div class="note">Комментарий: ${esc(o.details || '—')}</div>
+      <div class="row" style="margin-top:10px">
+        <select id="st-${esc(o.public_id)}">
+          <option value="in_progress" ${o.status==='in_progress'?'selected':''}>В работе</option>
+          <option value="completed" ${o.status==='completed'?'selected':''}>Выполнен</option>
+          <option value="cancelled" ${o.status==='cancelled'?'selected':''}>Отменён</option>
+        </select>
+        <input id="nt-${esc(o.public_id)}" value="${esc(o.operator_note)}" placeholder="Заметка клиенту">
+        <button class="btn" onclick="saveOrder('${esc(o.public_id)}')">Сохранить</button>
+      </div>
+    </div>`).join('') || '<div class="note">Заказов пока нет</div>';
+  document.getElementById('adm-tickets').innerHTML = d.tickets.map(t => `
+    <div class="card">
+      <b>${esc(t.public_id)}</b> — ${esc(t.subject)} (${esc(t.status)})
+      <div class="note">Заказ: ${esc(t.order_ref||'—')} | Контакт: ${esc(t.contact)}</div>
+      ${t.messages.map(m => `<div class="chat-msg ${m.sender==='operator'?'op':''}"><b>${m.sender==='operator'?'Оператор':'Клиент'}</b>: ${esc(m.body)}</div>`).join('')}
+      <div class="row" style="margin-top:8px">
+        <input id="rep-${esc(t.public_id)}" placeholder="Ответ клиенту...">
+        <button class="btn" onclick="sendReply('${esc(t.public_id)}')">Ответить</button>
+      </div>
+    </div>`).join('') || '<div class="note">Тикетов пока нет</div>';
+}
+async function saveOrder(id) {
+  await fetch('/api/admin/orders/' + encodeURIComponent(id), {
+    method:'POST', headers:{'Content-Type':'application/json','X-Admin-Token':TOKEN},
+    body:JSON.stringify({status:document.getElementById('st-'+id).value, operator_note:document.getElementById('nt-'+id).value})
+  });
+  loadAdmin();
+}
+async function sendReply(id) {
+  const msg = document.getElementById('rep-'+id).value.trim();
+  if (!msg) return;
+  await fetch('/api/admin/support/' + encodeURIComponent(id) + '/reply', {
+    method:'POST', headers:{'Content-Type':'application/json','X-Admin-Token':TOKEN},
+    body:JSON.stringify({message:msg})
+  });
+  loadAdmin();
+}
+</script></body></html>""".replace("__CSS__", BASE_CSS)
+
+HTML_PRIVACY = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Политика конфиденциальности</title>__CSS__</head><body>
+<div class="wrap"><div class="card">
+  <h2>Политика конфиденциальности</h2>
+  <p>1. Сервис обрабатывает только данные, необходимые для выполнения заказа и поддержки: одноразовый claim-токен, указанный контакт для связи, текст обращения и временные метки.</p>
+  <p>2. Сервис <b>не запрашивает и не хранит</b> пароли, коды двухфакторной аутентификации (2FA) и резервные коды сторонних аккаунтов.</p>
+  <p>3. Переданные данные используются исключительно оператором для обработки заказа и обратной связи и не передаются третьим лицам.</p>
+  <p>4. Вы вправе запросить удаление своих обращений через тикет-систему поддержки.</p>
+  <a href="/">← Вернуться на главную</a>
+</div></div></body></html>""".replace("__CSS__", BASE_CSS)
+
+HTML_TERMS = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Пользовательское соглашение</title>__CSS__</head><body>
+<div class="wrap"><div class="card">
+  <h2>Пользовательское соглашение</h2>
+  <p>1. Каждый claim-токен формата G3-... является одноразовым и привязывается к одному тикету заказа.</p>
+  <p>2. Заказы обрабатываются оператором вручную. Ориентировочный срок выполнения составляет 30–37 часов с момента создания тикета и отображается на странице отслеживания.</p>
+  <p>3. Отправляя форму, пользователь подтверждает корректность указанного контакта и согласие с Политикой конфиденциальности.</p>
+  <a href="/">← Вернуться на главную</a>
+</div></div></body></html>""".replace("__CSS__", BASE_CSS)
+
+
+async def start_web_server():
     app = web.Application()
-    app.router.add_get("/", lambda _: web.Response(text="OK"))
+    app.router.add_get("/", lambda _: web.Response(text=HTML_INDEX, content_type="text/html"))
+    app.router.add_get("/admin", lambda _: web.Response(text=HTML_ADMIN, content_type="text/html"))
+    app.router.add_get("/privacy", lambda _: web.Response(text=HTML_PRIVACY, content_type="text/html"))
+    app.router.add_get("/terms", lambda _: web.Response(text=HTML_TERMS, content_type="text/html"))
     app.router.add_get("/health", lambda _: web.Response(text="OK"))
+
+    app.router.add_post("/api/verify", w_api_verify)
+    app.router.add_post("/api/orders", w_api_create_order)
+    app.router.add_get("/api/orders/{query}", w_api_track_order)
+    app.router.add_post("/api/support", w_api_create_support)
+    app.router.add_get("/api/support/{public_id}", w_api_get_support)
+    app.router.add_post("/api/support/{public_id}/reply", w_api_user_reply)
+
+    app.router.add_post("/api/admin/login", w_api_admin_login)
+    app.router.add_get("/api/admin/data", w_api_admin_data)
+    app.router.add_post("/api/admin/orders/{public_id}", w_api_admin_update_order)
+    app.router.add_post("/api/admin/support/{public_id}/reply", w_api_admin_reply)
+
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.getenv("PORT", "10000"))
     await web.TCPSite(runner, "0.0.0.0", port).start()
 
 
+# ================= ЗАПУСК =================
 async def main():
+    global BOT_INSTANCE
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN is not set!")
     init_db()
-    await start_health_server()
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    BOT_INSTANCE = bot
+    await start_web_server()
     await bot.delete_webhook(drop_pending_updates=True)
     dp = Dispatcher()
     dp.include_router(router)
