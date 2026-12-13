@@ -1329,7 +1329,7 @@ async def cb_a_ok_ord(cb: CallbackQuery, bot: Bot):
     codes = gen_codes(oid, o["user_id"], o["qty"])
     ctext = "\n".join(codes)
 
-    # Ссылка на портал отправляется покупателю ТОЛЬКО после подтверждения покупки
+    # Ссылка на портал отправляется покупателю ТОЛЬКО здесь — после подтверждения покупки
     bl = db_lang(o["user_id"])
     portal_kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=tr(bl, "b_portal"), url=SITE_URL)]
@@ -1493,12 +1493,12 @@ async def cb_a_exp(cb: CallbackQuery):
     await cb.answer()
 
 
-# ================= ВСТРОЕННЫЙ САЙТ (ENGLISH PUBLIC UI + RU ADMIN) =================
+# ================= ВСТРОЕННЫЙ САЙТ (AIOHTTP) =================
 def calc_eta(created_ts: int, status: str) -> dict:
     if status == "completed":
-        return {"label": "Completed", "next_step_min": 0}
+        return {"label": "Выполнено", "next_step_min": 0}
     if status == "cancelled":
-        return {"label": "Cancelled", "next_step_min": 0}
+        return {"label": "Отменено", "next_step_min": 0}
     elapsed = max(0, int(time.time()) - created_ts)
     step_sec = STEP_HOURS * 3600
     steps = elapsed // step_sec
@@ -1506,11 +1506,11 @@ def calc_eta(created_ts: int, status: str) -> dict:
     rem_max = max(0, SLA_MAX_HOURS - steps * STEP_HOURS)
     next_min = max(1, (step_sec - (elapsed % step_sec)) // 60)
     if rem_min > 0:
-        label = f"~{rem_min}–{rem_max}h"
+        label = f"~{rem_min}–{rem_max} ч."
     elif rem_max > 0:
-        label = f"Up to {rem_max}h"
+        label = f"до {rem_max} ч."
     else:
-        label = "Finalizing by operator"
+        label = "Завершается оператором"
     return {"label": label, "next_step_min": next_min}
 
 
@@ -1532,31 +1532,31 @@ async def read_json(request: web.Request) -> dict:
 async def w_api_verify(request: web.Request) -> web.Response:
     token = ((await read_json(request)).get("token") or "").strip()
     if not token.startswith(CODE_PREFIX):
-        return web.json_response({"ok": False, "detail": f"Expected key format: {CODE_EXAMPLE}"})
+        return web.json_response({"ok": False, "detail": f"Ожидается ключ формата {CODE_EXAMPLE}"})
     with sqlite3.connect(DB_FILE) as conn:
         row = conn.execute("SELECT claimed FROM issued_codes WHERE code = ?", (token,)).fetchone()
     if not row:
-        return web.json_response({"ok": False, "detail": "Key not found"})
+        return web.json_response({"ok": False, "detail": "Ключ не найден"})
     if row[0]:
-        return web.json_response({"ok": False, "detail": "Key has already been activated"})
+        return web.json_response({"ok": False, "detail": "Ключ уже активирован"})
     return web.json_response({"ok": True})
 
 
 async def w_api_activate(request: web.Request) -> web.Response:
     data = await read_json(request)
     if not data.get("consent"):
-        return web.json_response({"ok": False, "detail": "Please agree to the Privacy Policy and Terms of Service"}, status=400)
+        return web.json_response({"ok": False, "detail": "Подтвердите согласие с политикой конфиденциальности"}, status=400)
     token = (data.get("token") or "").strip()
     contact = (data.get("contact") or "").strip()
     details = (data.get("details") or "").strip()
     if not token.startswith(CODE_PREFIX) or len(contact) < 2:
-        return web.json_response({"ok": False, "detail": "Please check your G3-... key and contact details"}, status=400)
+        return web.json_response({"ok": False, "detail": "Проверьте ключ G3-... и контакт для связи"}, status=400)
 
     now = int(time.time())
     with sqlite3.connect(DB_FILE) as conn:
         cur = conn.execute("UPDATE issued_codes SET claimed = 1 WHERE code = ? AND claimed = 0", (token,))
         if cur.rowcount == 0:
-            return web.json_response({"ok": False, "detail": "Key is invalid or already used"}, status=409)
+            return web.json_response({"ok": False, "detail": "Ключ недействителен или уже использован"}, status=409)
         conn.execute(
             """INSERT INTO activation_requests
                (claim_token, contact, details, consent_at, status, created_at, updated_at)
@@ -1581,7 +1581,7 @@ async def w_api_track(request: web.Request) -> web.Response:
         conn.row_factory = sqlite3.Row
         row = conn.execute("SELECT * FROM activation_requests WHERE claim_token = ?", (token,)).fetchone()
     if not row:
-        return web.json_response({"ok": False, "detail": "No activation found for this key"}, status=404)
+        return web.json_response({"ok": False, "detail": "Активация по этому ключу не найдена"}, status=404)
     return web.json_response({
         "token": row["claim_token"],
         "status": row["status"],
@@ -1594,13 +1594,13 @@ async def w_api_track(request: web.Request) -> web.Response:
 async def w_api_create_support(request: web.Request) -> web.Response:
     data = await read_json(request)
     if not data.get("consent"):
-        return web.json_response({"ok": False, "detail": "Consent to data processing is required"}, status=400)
+        return web.json_response({"ok": False, "detail": "Необходимо согласие на обработку данных"}, status=400)
     subject = (data.get("subject") or "").strip()
     body = (data.get("message") or "").strip()
     contact = (data.get("contact") or "").strip()
     claim_ref = (data.get("claim_ref") or "").strip()
     if len(subject) < 2 or len(body) < 2:
-        return web.json_response({"ok": False, "detail": "Please enter a subject and message"}, status=400)
+        return web.json_response({"ok": False, "detail": "Заполните тему и сообщение"}, status=400)
 
     now = int(time.time())
     access_code = "SUP-" + secrets.token_hex(3).upper()
@@ -1631,7 +1631,7 @@ async def w_api_get_support(request: web.Request) -> web.Response:
         conn.row_factory = sqlite3.Row
         t = conn.execute("SELECT * FROM support_tickets WHERE access_code = ?", (code,)).fetchone()
         if not t:
-            return web.json_response({"ok": False, "detail": "Ticket not found"}, status=404)
+            return web.json_response({"ok": False, "detail": "Обращение не найдено"}, status=404)
         msgs = conn.execute("SELECT sender, body, created_at FROM support_messages WHERE ticket_id = ? ORDER BY id ASC", (t["id"],)).fetchall()
     return web.json_response({
         "access_code": t["access_code"],
@@ -1645,11 +1645,11 @@ async def w_api_user_reply(request: web.Request) -> web.Response:
     code = request.match_info["code"].strip()
     body = ((await read_json(request)).get("message") or "").strip()
     if not body:
-        return web.json_response({"ok": False, "detail": "Message cannot be empty"}, status=400)
+        return web.json_response({"ok": False, "detail": "Пустое сообщение"}, status=400)
     with sqlite3.connect(DB_FILE) as conn:
         t = conn.execute("SELECT id FROM support_tickets WHERE access_code = ?", (code,)).fetchone()
         if not t:
-            return web.json_response({"ok": False, "detail": "Ticket not found"}, status=404)
+            return web.json_response({"ok": False, "detail": "Обращение не найдено"}, status=404)
         conn.execute("INSERT INTO support_messages (ticket_id, sender, body, created_at) VALUES (?, 'user', ?, ?)", (t[0], body, int(time.time())))
         conn.execute("UPDATE support_tickets SET status = 'open' WHERE id = ?", (t[0],))
         conn.commit()
@@ -1731,7 +1731,7 @@ async def w_api_admin_reply(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
-# ================= HTML СТРАНИЦЫ (ENGLISH PUBLIC SITE) =================
+# ================= ОРИГИНАЛЬНЫЙ ДИЗАЙН САЙТА =================
 BASE_CSS = r"""<style>
   :root {
     --bg:#090a0d; --surf:#13151b; --surf2:#191c24; --line:#262a35;
@@ -1778,100 +1778,100 @@ BASE_CSS = r"""<style>
   footer { margin-top:36px; padding-top:18px; border-top:1px solid var(--line); display:flex; justify-content:space-between; flex-wrap:wrap; gap:12px; font-size:13px; color:var(--muted); }
 </style>"""
 
-HTML_INDEX = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+HTML_INDEX = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>G3 Key Hub — Activation Portal</title>__CSS__</head><body>
+<title>G3 Key Hub — Портал активации</title>__CSS__</head><body>
 <div class="shell">
   <header>
     <div class="logo"><div class="logo-mark">G3</div>G3 Key Hub</div>
     <nav class="nav">
-      <button class="active" onclick="go('claim', this)">Activate</button>
-      <button onclick="go('track', this)">Status & ETA</button>
-      <button onclick="go('support', this)">Support</button>
+      <button class="active" onclick="go('claim', this)">Активация</button>
+      <button onclick="go('track', this)">Время и статус</button>
+      <button onclick="go('support', this)">Поддержка</button>
     </nav>
   </header>
 
   <div class="grid">
     <main>
       <section id="v-claim" class="panel">
-        <h1>Submit Key for Activation</h1>
-        <p class="sub">Enter your one-time <b>G3-</b> claim key issued by our Telegram bot. An operator will process your request manually.</p>
+        <h1>Оформление активации</h1>
+        <p class="sub">Введите одноразовый ключ <b>G3-</b>, выданный Telegram-ботом. После отправки оператор возьмёт заявку в ручную обработку.</p>
 
-        <label>Claim Key</label>
+        <label>Ключ активации</label>
         <div class="inline">
           <input id="c-token" class="mono" placeholder="__EXAMPLE__">
-          <button class="btn ghost" type="button" onclick="verifyKey()">Verify</button>
+          <button class="btn ghost" type="button" onclick="verifyKey()">Проверить</button>
         </div>
         <div id="v-msg"></div>
 
-        <label>Contact (Telegram @username or Email)</label>
-        <input id="c-contact" placeholder="@username or name@domain.com">
+        <label>Контакт для обратной связи (Telegram или Email)</label>
+        <input id="c-contact" placeholder="@username или name@domain.com">
 
-        <label>Note (do not enter passwords or 2FA codes)</label>
-        <textarea id="c-details" rows="3" placeholder="Optional note for the operator..."></textarea>
+        <label>Примечание (пароли и 2FA-коды указывать не нужно)</label>
+        <textarea id="c-details" rows="3" placeholder="Комментарий для оператора..."></textarea>
 
         <label class="check">
           <input type="checkbox" id="c-consent">
-          <span>I agree to the <a href="/privacy" target="_blank">Privacy Policy</a> and <a href="/terms" target="_blank">Terms of Service</a>.</span>
+          <span>Подтверждаю согласие с <a href="/privacy" target="_blank">Политикой конфиденциальности</a> и <a href="/terms" target="_blank">Условиями сервиса</a>.</span>
         </label>
 
         <div style="margin-top:18px">
-          <button class="btn" onclick="submitClaim()">Submit Activation</button>
+          <button class="btn" onclick="submitClaim()">Отправить на активацию</button>
         </div>
         <div id="c-res"></div>
       </section>
 
       <section id="v-track" class="panel" style="display:none">
-        <h1>Track Activation Status</h1>
-        <p class="sub">Enter your submitted <b>G3-...</b> key to check current status and estimated remaining time.</p>
-        <label>Your G3 Key</label>
+        <h1>Отслеживание по ключу</h1>
+        <p class="sub">Введите ваш активированный ключ <b>G3-...</b>, чтобы увидеть текущий статус и оставшееся ориентировочное время.</p>
+        <label>Ваш ключ G3</label>
         <div class="inline">
           <input id="t-token" class="mono" placeholder="__EXAMPLE__">
-          <button class="btn" onclick="trackKey()">Check</button>
+          <button class="btn" onclick="trackKey()">Показать</button>
         </div>
         <div id="t-res"></div>
       </section>
 
       <section id="v-support" class="panel" style="display:none">
-        <h1>Support Tickets</h1>
-        <p class="sub">Open a new support ticket or resume an existing thread using your ticket code.</p>
+        <h1>Поддержка</h1>
+        <p class="sub">Создайте новое обращение или откройте переписку по коду тикета.</p>
         <div class="inline">
-          <input id="s-code" class="mono" placeholder="Ticket code (SUP-XXXXXX)">
-          <button class="btn ghost" onclick="openTicket()">Open Thread</button>
+          <input id="s-code" class="mono" placeholder="Код обращения (SUP-XXXXXX)">
+          <button class="btn ghost" onclick="openTicket()">Открыть чат</button>
         </div>
         <div id="s-chat" style="margin-top:12px"></div>
         <hr style="border:0;border-top:1px solid var(--line);margin:22px 0">
-        <h3>New Ticket</h3>
-        <label>G3 Key (optional)</label>
+        <h3>Новое обращение</h3>
+        <label>Ключ G3 (если вопрос по активации)</label>
         <input id="s-ref" class="mono" placeholder="__EXAMPLE__">
-        <label>Contact</label>
-        <input id="s-contact" placeholder="@username or email">
-        <label>Subject</label>
-        <input id="s-subj" placeholder="Briefly describe your question">
-        <label>Message</label>
+        <label>Контакт для связи</label>
+        <input id="s-contact" placeholder="@username или email">
+        <label>Тема</label>
+        <input id="s-subj" placeholder="Кратко опишите вопрос">
+        <label>Сообщение</label>
         <textarea id="s-body" rows="3"></textarea>
         <label class="check">
           <input type="checkbox" id="s-consent">
-          <span>I agree to the <a href="/privacy" target="_blank">Privacy Policy</a></span>
+          <span>Согласен с <a href="/privacy" target="_blank">Политикой конфиденциальности</a></span>
         </label>
-        <div style="margin-top:14px"><button class="btn" onclick="sendTicket()">Create Ticket</button></div>
+        <div style="margin-top:14px"><button class="btn" onclick="sendTicket()">Создать обращение</button></div>
         <div id="s-res"></div>
       </section>
     </main>
 
     <aside>
       <div class="side-card">
-        <h3>Processing Policy</h3>
-        <div class="pill">Manual fulfillment · ~30–37h</div>
+        <h3>Регламент обработки</h3>
+        <div class="pill">Ручная работа · ~30–37 ч.</div>
         <ul class="step-list" style="margin-top:12px">
-          <li><b>1. Key Verification</b> — Each key is validated against our bot registry and can only be claimed once.</li>
-          <li><b>2. Live ETA Timer</b> — The estimated window updates automatically every 2 hours from submission.</li>
-          <li><b>3. Completion</b> — An operator marks your request completed manually and may attach a note.</li>
+          <li><b>1. Проверка ключа</b> — токен сверяется с базой выданных ключей бота и используется ровно один раз.</li>
+          <li><b>2. Живой таймер</b> — ориентировочное время ожидания обновляется каждые 2 часа с момента отправки.</li>
+          <li><b>3. Готовность</b> — оператор закрывает заявку вручную и при необходимости оставляет заметку.</li>
         </ul>
       </div>
       <div class="side-card">
-        <h3>Security Notice</h3>
-        <p class="sub" style="margin:0">We never ask for or store passwords, backup codes, or 2FA secrets for third-party accounts.</p>
+        <h3>Безопасность</h3>
+        <p class="sub" style="margin:0">Мы никогда не запрашиваем пароли, резервные коды или 2FA-ключи от сторонних учётных записей.</p>
       </div>
     </aside>
   </div>
@@ -1879,9 +1879,9 @@ HTML_INDEX = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
   <footer>
     <span>© G3 Key Hub</span>
     <div style="display:flex;gap:16px">
-      <a href="/privacy">Privacy Policy</a>
-      <a href="/terms">Terms of Service</a>
-      <a href="/admin">Operator</a>
+      <a href="/privacy">Политика конфиденциальности</a>
+      <a href="/terms">Условия сервиса</a>
+      <a href="/admin">Оператор</a>
     </div>
   </footer>
 </div>
@@ -1899,11 +1899,11 @@ function go(id, btn) {
 async function verifyKey() {
   const token = document.getElementById('c-token').value.trim();
   const box = document.getElementById('v-msg');
-  box.innerHTML = '<div class="sub" style="margin-top:8px">Checking key...</div>';
+  box.innerHTML = '<div class="sub" style="margin-top:8px">Проверяем ключ...</div>';
   const r = await fetch('/api/verify', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({token})});
   const d = await r.json();
   box.innerHTML = d.ok
-    ? '<div class="alert ok">Key verified and ready for activation.</div>'
+    ? '<div class="alert ok">Ключ подтверждён и готов к активации.</div>'
     : '<div class="alert err">' + esc(d.detail) + '</div>';
 }
 
@@ -1918,10 +1918,10 @@ async function submitClaim() {
   const r = await fetch('/api/activate', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
   const d = await r.json();
   if (r.ok && d.ok) {
-    box.innerHTML = '<div class="alert ok">Activation request submitted.<br>Estimated time: <b>' + esc(d.eta.label) + '</b><br>Track progress under «Status & ETA» using your key <code>' + esc(d.token) + '</code>.</div>';
+    box.innerHTML = '<div class="alert ok">Заявка принята в работу.<br>Ожидаемое время: <b>' + esc(d.eta.label) + '</b><br>Отслеживайте статус во вкладке «Время и статус» по вашему ключу <code>' + esc(d.token) + '</code>.</div>';
     document.getElementById('t-token').value = d.token;
   } else {
-    box.innerHTML = '<div class="alert err">' + esc(d.detail || 'Error') + '</div>';
+    box.innerHTML = '<div class="alert err">' + esc(d.detail || 'Ошибка') + '</div>';
   }
 }
 
@@ -1932,12 +1932,12 @@ async function trackKey() {
   const r = await fetch('/api/track/' + encodeURIComponent(tok));
   const d = await r.json();
   if (!r.ok) { box.innerHTML = '<div class="alert err">' + esc(d.detail) + '</div>'; return; }
-  const st = {in_progress:'In progress', completed:'Completed', cancelled:'Cancelled'}[d.status] || d.status;
+  const st = {in_progress:'В работе у оператора', completed:'Выполнено', cancelled:'Отменено'}[d.status] || d.status;
   let timer = '';
   if (d.status === 'in_progress') {
-    timer = '<div class="timer-card"><div class="sub" style="margin:0">Estimated remaining time</div><div class="timer-big">' + esc(d.eta.label) + '</div><div class="sub" style="margin:0">Decreases every 2 hours (next update in ~' + d.eta.next_step_min + ' min)</div></div>';
+    timer = '<div class="timer-card"><div class="sub" style="margin:0">Ориентировочное время ожидания</div><div class="timer-big">' + esc(d.eta.label) + '</div><div class="sub" style="margin:0">Уменьшается каждые 2 часа (следующее обновление через ~' + d.eta.next_step_min + ' мин.)</div></div>';
   }
-  box.innerHTML = '<div class="alert ok"><b>Status:</b> ' + esc(st) + '<br><b>Submitted:</b> ' + esc(d.created_at) + (d.operator_note ? '<br><b>Operator note:</b> ' + esc(d.operator_note) : '') + '</div>' + timer;
+  box.innerHTML = '<div class="alert ok"><b>Статус:</b> ' + esc(st) + '<br><b>Отправлено:</b> ' + esc(d.created_at) + (d.operator_note ? '<br><b>Комментарий оператора:</b> ' + esc(d.operator_note) : '') + '</div>' + timer;
 }
 
 async function sendTicket() {
@@ -1952,7 +1952,7 @@ async function sendTicket() {
   const r = await fetch('/api/support', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
   const d = await r.json();
   if (r.ok && d.ok) {
-    box.innerHTML = '<div class="alert ok">Ticket created. Save your thread code: <b>' + esc(d.access_code) + '</b></div>';
+    box.innerHTML = '<div class="alert ok">Обращение создано. Сохраните код чата: <b>' + esc(d.access_code) + '</b></div>';
     document.getElementById('s-code').value = d.access_code;
     openTicket();
   } else {
@@ -1970,9 +1970,9 @@ async function openTicket() {
   ACTIVE_TICKET = d.access_code;
   let h = '<div class="sub" style="margin-bottom:8px"><b>' + esc(d.subject) + '</b> · <span class="pill">' + esc(d.status) + '</span></div>';
   d.messages.forEach(m => {
-    h += '<div class="bubble ' + (m.sender==='operator'?'op':'') + '"><b>' + (m.sender==='operator'?'Operator':'You') + '</b> <span style="color:var(--muted);font-size:12px">' + esc(m.at) + '</span><div>' + esc(m.body) + '</div></div>';
+    h += '<div class="bubble ' + (m.sender==='operator'?'op':'') + '"><b>' + (m.sender==='operator'?'Оператор':'Вы') + '</b> <span style="color:var(--muted);font-size:12px">' + esc(m.at) + '</span><div>' + esc(m.body) + '</div></div>';
   });
-  h += '<div class="inline" style="margin-top:10px"><input id="s-rep" placeholder="Write a reply..."><button class="btn ghost" onclick="replyTicket()">Send</button></div>';
+  h += '<div class="inline" style="margin-top:10px"><input id="s-rep" placeholder="Написать ответ..."><button class="btn ghost" onclick="replyTicket()">Отправить</button></div>';
   box.innerHTML = h;
 }
 
@@ -1990,7 +1990,7 @@ HTML_ADMIN = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <div class="shell">
   <header>
     <div class="logo"><div class="logo-mark">G3</div>Панель оператора</div>
-    <a href="/">← На сайт</a>
+    <a href="/">← Вернуться на сайт</a>
   </header>
 
   <div id="login-box" class="panel" style="max-width:460px">
@@ -2087,23 +2087,23 @@ async function sendReply(code) {
 }
 </script></body></html>""".replace("__CSS__", BASE_CSS)
 
-HTML_PRIVACY = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Privacy Policy — G3 Key Hub</title>__CSS__</head><body>
+HTML_PRIVACY = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Политика конфиденциальности</title>__CSS__</head><body>
 <div class="shell"><div class="panel">
-  <h1>Privacy Policy</h1>
-  <p>1. We only process information necessary to fulfill your activation request and provide support: your one-time <code>G3-...</code> claim key, contact details, optional comment, and submission timestamp.</p>
-  <p>2. We <b>never request or store</b> passwords, 2FA secrets, or backup codes for any third-party accounts.</p>
-  <p>3. Submitted details are used solely by the operator to handle your request and communicate with you, and are not shared with third parties.</p>
-  <p>4. You may request deletion of your support tickets at any time through the Support section.</p>
-  <a href="/">← Back to Portal</a>
+  <h1>Политика конфиденциальности</h1>
+  <p>1. Сервис обрабатывает только сведения, необходимые для активации ключа и поддержки: одноразовый ключ <code>G3-...</code>, указанный контакт, текст комментария и время обращения.</p>
+  <p>2. Сервис <b>не запрашивает и не хранит</b> пароли, 2FA-ключи и резервные коды сторонних аккаунтов.</p>
+  <p>3. Переданные данные используются оператором исключительно для исполнения заявки и обратной связи и не передаются третьим лицам.</p>
+  <p>4. Вы можете запросить удаление своих обращений через раздел поддержки.</p>
+  <a href="/">← На главную</a>
 </div></div></body></html>""".replace("__CSS__", BASE_CSS)
 
-HTML_TERMS = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Terms of Service — G3 Key Hub</title>__CSS__</head><body>
+HTML_TERMS = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Условия сервиса</title>__CSS__</head><body>
 <div class="shell"><div class="panel">
-  <h1>Terms of Service</h1>
-  <p>1. Each <code>G3-...</code> claim key is single-use and binds to one activation request upon submission.</p>
-  <p>2. Requests are handled manually by an operator. The estimated turnaround time is 30–37 hours and is displayed on the Status & ETA tab.</p>
-  <p>3. By submitting a form, you confirm that your contact information is accurate and that you accept our Privacy Policy.</p>
-  <a href="/">← Back to Portal</a>
+  <h1>Условия сервиса</h1>
+  <p>1. Каждый ключ формата <code>G3-...</code> является одноразовым и привязывается к одной заявке на активацию.</p>
+  <p>2. Обработка выполняется оператором вручную. Ориентировочный срок составляет 30–37 часов и отображается в разделе отслеживания.</p>
+  <p>3. Отправляя форму, пользователь подтверждает корректность контакта для связи и согласие с Политикой конфиденциальности.</p>
+  <a href="/">← На главную</a>
 </div></div></body></html>""".replace("__CSS__", BASE_CSS)
 
 
