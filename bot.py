@@ -8,7 +8,6 @@ import sqlite3
 import string
 import time
 from datetime import datetime, timezone
-from urllib.parse import urlparse
 
 from aiohttp import ClientSession, ClientTimeout, web
 from aiogram import Bot, Dispatcher, F, Router
@@ -47,14 +46,14 @@ SITE_URL = (
 SUPPORT_CONTACT = os.getenv("SUPPORT_CONTACT", "@your_support")
 
 ITEM_TITLE = "Gemini Pro · 3 Months Access Key"
-ITEM_PRICE = 0.50              # значение по умолчанию, меняется через админку
+ITEM_PRICE = 0.50
 DEFAULT_MIN_QTY = 20
-DEFAULT_STOCK = 2643 * 8       # 21 144 шт.
+DEFAULT_STOCK = 2643 * 8
 RESTOCK_THRESHOLD = 8000
 RESTOCK_TARGET = 2643 * 8
 DEFAULT_SOLD = 0
 REFERRAL_PERCENT = 0.01
-DEFAULT_LANG = "hi"
+DEFAULT_LANG = "en"                # ← АНГЛИЙСКИЙ по умолчанию
 
 CODE_PREFIX = "G3-"
 CODE_RANDOM_LEN = 24
@@ -87,7 +86,7 @@ METHOD_RU = {
     "balance": "Баланс бота",
 }
 
-# ================= ЛОКАЛИЗАЦИЯ КЛИЕНТОВ (HI / EN / ZH) =================
+# ================= ЛОКАЛИЗАЦИЯ КЛИЕНТОВ (EN / HI / ZH) =================
 TEXTS = {
     "hi": {
         "home": (
@@ -448,14 +447,14 @@ def init_db():
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY, username TEXT, balance REAL DEFAULT 0,
                 spent REAL DEFAULT 0, ref_earned REAL DEFAULT 0, referrer_id INTEGER,
-                lang TEXT DEFAULT 'hi', created_at TEXT
+                lang TEXT DEFAULT 'en', created_at TEXT
             )
         """)
         ucols = {r[1] for r in c.execute("PRAGMA table_info(users)").fetchall()}
         if "ref_earned" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN ref_earned REAL DEFAULT 0")
         if "lang" not in ucols:
-            c.execute("ALTER TABLE users ADD COLUMN lang TEXT DEFAULT 'hi'")
+            c.execute("ALTER TABLE users ADD COLUMN lang TEXT DEFAULT 'en'")
 
         c.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
         c.execute("""
@@ -519,7 +518,7 @@ def init_db():
             "stock": str(DEFAULT_STOCK),
             "sold": str(DEFAULT_SOLD),
             "min_qty": str(DEFAULT_MIN_QTY),
-            "item_price": str(ITEM_PRICE),        # НОВОЕ: цена за ключ
+            "item_price": str(ITEM_PRICE),     # ← цена за ключ
             "site_maintenance": "0",
             "crypto_addr": DEFAULT_CRYPTO_ADDR,
             "send_token": DEFAULT_SEND_TOKEN,
@@ -545,7 +544,7 @@ def db_set(key: str, value: str):
 def db_get_int(key: str, default: int = 0) -> int:
     try:
         return int(db_get(key, str(default)))
-    except (ValueError, TypeError):
+    except ValueError:
         return default
 
 
@@ -685,7 +684,7 @@ class DepositState(StatesGroup):
 class AdminState(StatesGroup):
     stock = State()
     min_qty = State()
-    price = State()               # НОВОЕ
+    price = State()          # ← цена
     crypto_addr = State()
     send_token = State()
     send_manual = State()
@@ -1111,9 +1110,9 @@ async def cb_lang(cb: CallbackQuery):
     lang = db_lang(cb.from_user.id)
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
+            InlineKeyboardButton(text="🇬🇧 EN", callback_data="slang:en"),
             InlineKeyboardButton(text="🇮🇳 हिन्दी", callback_data="slang:hi"),
             InlineKeyboardButton(text="🇨🇳 中文", callback_data="slang:zh"),
-            InlineKeyboardButton(text="🇬🇧 EN", callback_data="slang:en"),
         ],
         [InlineKeyboardButton(text=tr(lang, "b_back"), callback_data="main_menu")],
     ])
@@ -1214,7 +1213,9 @@ async def cb_a_price(cb: CallbackQuery, state: FSMContext):
         f"💰 <b>Цена за 1 ключ</b>\n\n"
         f"Текущая: <b>${db_get_price():.2f}</b>\n\n"
         f"Отправьте новую цену в USD (например <code>0.50</code> или <code>1.25</code>):",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="a_menu")]]),
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="a_menu")]]
+        ),
     )
     await cb.answer()
 
@@ -1569,9 +1570,7 @@ async def cb_a_exp(cb: CallbackQuery):
     txt = "\n".join(f"{r[0]} | user={r[1]} | {'USED' if r[2] else 'FREE'} | {r[3]}" for r in rows)
     await cb.message.answer_document(BufferedInputFile(txt.encode(), filename="all_G3_keys.txt"), caption=f"📄 Всего ключей: {len(rows)}")
     await cb.answer()
-
-
-# ================= ВСТРОЕННЫЙ САЙТ =================
+# ================= ВСТРОЕННЫЙ САЙТ (ENGLISH PUBLIC + RU ADMIN) =================
 def calc_eta(created_ts: int, status: str) -> dict:
     if status == "completed":
         return {"label": "Completed", "next_step_min": 0}
@@ -1607,7 +1606,10 @@ async def read_json(request: web.Request) -> dict:
 
 
 def maint_json() -> web.Response:
-    return web.json_response({"ok": False, "detail": "The portal is currently under scheduled maintenance. Please try again later."}, status=503)
+    return web.json_response(
+        {"ok": False, "detail": "The portal is currently under scheduled maintenance. Please try again later."},
+        status=503,
+    )
 
 
 async def w_page_index(request: web.Request) -> web.Response:
@@ -1741,7 +1743,10 @@ async def w_api_get_support(request: web.Request) -> web.Response:
         t = conn.execute("SELECT * FROM support_tickets WHERE access_code = ?", (code,)).fetchone()
         if not t:
             return web.json_response({"ok": False, "detail": "Ticket not found"}, status=404)
-        msgs = conn.execute("SELECT sender, body, created_at FROM support_messages WHERE ticket_id = ? ORDER BY id ASC", (t["id"],)).fetchall()
+        msgs = conn.execute(
+            "SELECT sender, body, created_at FROM support_messages WHERE ticket_id = ? ORDER BY id ASC",
+            (t["id"],),
+        ).fetchall()
     return web.json_response({
         "access_code": t["access_code"],
         "subject": t["subject"],
@@ -1761,10 +1766,15 @@ async def w_api_user_reply(request: web.Request) -> web.Response:
         t = conn.execute("SELECT id FROM support_tickets WHERE access_code = ?", (code,)).fetchone()
         if not t:
             return web.json_response({"ok": False, "detail": "Ticket not found"}, status=404)
-        conn.execute("INSERT INTO support_messages (ticket_id, sender, body, created_at) VALUES (?, 'user', ?, ?)", (t[0], body, int(time.time())))
+        conn.execute(
+            "INSERT INTO support_messages (ticket_id, sender, body, created_at) VALUES (?, 'user', ?, ?)",
+            (t[0], body, int(time.time())),
+        )
         conn.execute("UPDATE support_tickets SET status = 'open' WHERE id = ?", (t[0],))
         conn.commit()
-    await ping_admins(f"💬 Новое сообщение в обращении <b>{html.escape(code)}</b>:\n{html.escape(body)}\n🛠 {SITE_URL}/admin")
+    await ping_admins(
+        f"💬 Новое сообщение в обращении <b>{html.escape(code)}</b>:\n{html.escape(body)}\n🛠 {SITE_URL}/admin"
+    )
     return web.json_response({"ok": True})
 
 
@@ -1796,7 +1806,10 @@ async def w_api_admin_data(request: web.Request) -> web.Response:
         } for r in reqs]
         out_tickets = []
         for t in tickets:
-            msgs = conn.execute("SELECT sender, body, created_at FROM support_messages WHERE ticket_id = ? ORDER BY id ASC", (t["id"],)).fetchall()
+            msgs = conn.execute(
+                "SELECT sender, body, created_at FROM support_messages WHERE ticket_id = ? ORDER BY id ASC",
+                (t["id"],),
+            ).fetchall()
             out_tickets.append({
                 "access_code": t["access_code"],
                 "claim_ref": t["claim_ref"],
@@ -1841,4 +1854,463 @@ async def w_api_admin_reply(request: web.Request) -> web.Response:
     if not body:
         return web.json_response({"ok": False, "detail": "Пустой ответ"}, status=400)
     with sqlite3.connect(DB_FILE) as conn:
-        t = conn.execute("SELECT id FROM support_tickets
+        t = conn.execute("SELECT id FROM support_tickets WHERE access_code = ?", (code,)).fetchone()
+        if not t:
+            return web.json_response({"ok": False, "detail": "Обращение не найдено"}, status=404)
+        conn.execute(
+            "INSERT INTO support_messages (ticket_id, sender, body, created_at) VALUES (?, 'operator', ?, ?)",
+            (t[0], body, int(time.time())),
+        )
+        conn.execute("UPDATE support_tickets SET status = 'answered' WHERE id = ?", (t[0],))
+        conn.commit()
+    return web.json_response({"ok": True})
+
+
+# ================= HTML СТРАНИЦЫ =================
+BASE_CSS = r"""<style>
+  :root {
+    --bg:#090a0d; --surf:#13151b; --surf2:#191c24; --line:#262a35;
+    --accent:#f59e0b; --accent-soft:rgba(245,158,11,.13);
+    --text:#f3f4f6; --muted:#94a3b8;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; line-height:1.5; }
+  .shell { max-width:1040px; margin:0 auto; padding:28px 18px 64px; }
+  header { display:flex; justify-content:space-between; align-items:center; gap:14px; flex-wrap:wrap; margin-bottom:28px; }
+  .logo { display:flex; align-items:center; gap:12px; font-weight:800; font-size:19px; letter-spacing:-.02em; }
+  .logo-mark { width:34px; height:34px; border-radius:9px; background:var(--accent); color:#0b0c0f; display:grid; place-items:center; font-weight:900; font-size:14px; }
+  .nav { display:flex; gap:6px; background:var(--surf); padding:5px; border-radius:11px; border:1px solid var(--line); }
+  .nav button { background:transparent; border:none; color:var(--muted); padding:9px 15px; border-radius:8px; font-weight:600; font-size:13px; cursor:pointer; }
+  .nav button.active { background:var(--accent); color:#0b0c0f; }
+  .grid { display:grid; grid-template-columns:1.55fr 1fr; gap:20px; align-items:start; }
+  @media (max-width:780px) { .grid { grid-template-columns:1fr; } }
+  .panel { background:var(--surf); border:1px solid var(--line); border-radius:16px; padding:24px; }
+  .side-card { background:var(--surf2); border:1px solid var(--line); border-radius:16px; padding:20px; margin-bottom:16px; }
+  h1 { margin:0 0 8px; font-size:24px; letter-spacing:-.02em; }
+  h3 { margin:0 0 10px; font-size:15px; }
+  .sub { margin:0 0 18px; font-size:14px; color:var(--muted); }
+  label { display:block; font-size:12px; font-weight:600; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:16px 0 6px; }
+  input, textarea, select { width:100%; background:#0c0e13; border:1px solid var(--line); color:var(--text); padding:12px 13px; border-radius:10px; font-size:14px; outline:none; }
+  input:focus, textarea:focus, select:focus { border-color:var(--accent); }
+  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .inline { display:flex; gap:10px; }
+  .btn { background:var(--accent); color:#0b0c0f; border:none; padding:12px 20px; border-radius:10px; font-weight:700; font-size:14px; cursor:pointer; white-space:nowrap; }
+  .btn.ghost { background:#202430; color:var(--text); }
+  .check { display:flex; gap:10px; align-items:flex-start; margin-top:16px; font-size:13px; color:var(--muted); text-transform:none; letter-spacing:0; font-weight:400; }
+  .check input { width:auto; margin-top:3px; }
+  .alert { padding:13px 14px; border-radius:10px; margin-top:14px; font-size:14px; }
+  .alert.ok { background:rgba(34,197,94,.12); border:1px solid rgba(34,197,94,.4); color:#bbf7d0; }
+  .alert.err { background:rgba(239,68,68,.12); border:1px solid rgba(239,68,68,.4); color:#fecaca; }
+  .timer-card { margin-top:16px; padding:18px; border-radius:12px; background:var(--accent-soft); border:1px solid rgba(245,158,11,.35); }
+  .timer-big { font-size:28px; font-weight:800; color:var(--accent); margin:4px 0; }
+  .step-list { list-style:none; padding:0; margin:0; font-size:13px; color:var(--muted); }
+  .step-list li { padding:8px 0; border-bottom:1px solid var(--line); }
+  .step-list li:last-child { border-bottom:none; }
+  .bubble { padding:11px 13px; border-radius:10px; margin:8px 0; background:#0e1016; border:1px solid var(--line); font-size:14px; }
+  .bubble.op { border-color:rgba(245,158,11,.45); background:rgba(245,158,11,.07); }
+  .pill { display:inline-block; padding:3px 9px; border-radius:99px; font-size:12px; font-weight:700; background:var(--accent-soft); color:var(--accent); }
+  a { color:var(--accent); text-decoration:none; }
+  footer { margin-top:36px; padding-top:18px; border-top:1px solid var(--line); display:flex; justify-content:space-between; flex-wrap:wrap; gap:12px; font-size:13px; color:var(--muted); }
+</style>"""
+
+HTML_MAINTENANCE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>G3 Key Hub — Scheduled Maintenance</title>__CSS__</head><body>
+<div class="shell" style="max-width:620px;padding-top:90px">
+  <div class="panel" style="text-align:center;padding:38px 26px">
+    <div class="logo-mark" style="margin:0 auto 16px;width:46px;height:46px;font-size:18px">G3</div>
+    <h1>Scheduled Maintenance</h1>
+    <p class="sub" style="margin-bottom:20px">The activation portal is temporarily closed for technical maintenance. Existing keys and requests remain safe — please check back shortly.</p>
+    <span class="pill">Maintenance in progress</span>
+  </div>
+</div></body></html>""".replace("__CSS__", BASE_CSS)
+
+HTML_INDEX = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>G3 Key Hub — Activation Portal</title>__CSS__</head><body>
+<div class="shell">
+  <header>
+    <div class="logo"><div class="logo-mark">G3</div>G3 Key Hub</div>
+    <nav class="nav">
+      <button class="active" onclick="go('claim', this)">Activate</button>
+      <button onclick="go('track', this)">Status & ETA</button>
+      <button onclick="go('support', this)">Support</button>
+    </nav>
+  </header>
+
+  <div class="grid">
+    <main>
+      <section id="v-claim" class="panel">
+        <h1>Submit Key for Activation</h1>
+        <p class="sub">Enter your one-time <b>G3-</b> claim key issued by our Telegram bot. An operator will process your request manually.</p>
+        <label>Claim Key</label>
+        <div class="inline">
+          <input id="c-token" class="mono" placeholder="__EXAMPLE__">
+          <button class="btn ghost" type="button" onclick="verifyKey()">Verify</button>
+        </div>
+        <div id="v-msg"></div>
+        <label>Contact (Telegram @username or Email)</label>
+        <input id="c-contact" placeholder="@username or name@domain.com">
+        <label>Note (do not enter passwords or 2FA codes)</label>
+        <textarea id="c-details" rows="3" placeholder="Optional note for the operator..."></textarea>
+        <label class="check">
+          <input type="checkbox" id="c-consent">
+          <span>I agree to the <a href="/privacy" target="_blank">Privacy Policy</a> and <a href="/terms" target="_blank">Terms of Service</a>.</span>
+        </label>
+        <div style="margin-top:18px"><button class="btn" onclick="submitClaim()">Submit Activation</button></div>
+        <div id="c-res"></div>
+      </section>
+
+      <section id="v-track" class="panel" style="display:none">
+        <h1>Track Activation Status</h1>
+        <p class="sub">Enter your submitted <b>G3-...</b> key to check current status and estimated remaining time.</p>
+        <label>Your G3 Key</label>
+        <div class="inline">
+          <input id="t-token" class="mono" placeholder="__EXAMPLE__">
+          <button class="btn" onclick="trackKey()">Check</button>
+        </div>
+        <div id="t-res"></div>
+      </section>
+
+      <section id="v-support" class="panel" style="display:none">
+        <h1>Support Tickets</h1>
+        <p class="sub">Open a new support ticket or resume an existing thread using your ticket code.</p>
+        <div class="inline">
+          <input id="s-code" class="mono" placeholder="Ticket code (SUP-XXXXXX)">
+          <button class="btn ghost" onclick="openTicket()">Open Thread</button>
+        </div>
+        <div id="s-chat" style="margin-top:12px"></div>
+        <hr style="border:0;border-top:1px solid var(--line);margin:22px 0">
+        <h3>New Ticket</h3>
+        <label>G3 Key (optional)</label>
+        <input id="s-ref" class="mono" placeholder="__EXAMPLE__">
+        <label>Contact</label>
+        <input id="s-contact" placeholder="@username or email">
+        <label>Subject</label>
+        <input id="s-subj" placeholder="Briefly describe your question">
+        <label>Message</label>
+        <textarea id="s-body" rows="3"></textarea>
+        <label class="check">
+          <input type="checkbox" id="s-consent">
+          <span>I agree to the <a href="/privacy" target="_blank">Privacy Policy</a></span>
+        </label>
+        <div style="margin-top:14px"><button class="btn" onclick="sendTicket()">Create Ticket</button></div>
+        <div id="s-res"></div>
+      </section>
+    </main>
+
+    <aside>
+      <div class="side-card">
+        <h3>Processing Policy</h3>
+        <div class="pill">Manual fulfillment · ~30–37h</div>
+        <ul class="step-list" style="margin-top:12px">
+          <li><b>1. Key Verification</b> — Each key is validated against our bot registry and can only be claimed once.</li>
+          <li><b>2. Live ETA Timer</b> — The estimated window updates automatically every 2 hours from submission.</li>
+          <li><b>3. Completion</b> — An operator marks your request completed manually and may attach a note.</li>
+        </ul>
+      </div>
+      <div class="side-card">
+        <h3>Security Notice</h3>
+        <p class="sub" style="margin:0">We never ask for or store passwords, backup codes, or 2FA secrets for third-party accounts.</p>
+      </div>
+    </aside>
+  </div>
+
+  <footer>
+    <span>© G3 Key Hub</span>
+    <div style="display:flex;gap:16px">
+      <a href="/privacy">Privacy Policy</a>
+      <a href="/terms">Terms of Service</a>
+      <a href="/admin">Operator</a>
+    </div>
+  </footer>
+</div>
+
+<script>
+const esc = s => String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let ACTIVE_TICKET = '';
+
+function go(id, btn) {
+  ['claim','track','support'].forEach(v => document.getElementById('v-'+v).style.display = v===id?'block':'none');
+  document.querySelectorAll('.nav button').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+}
+
+async function verifyKey() {
+  const token = document.getElementById('c-token').value.trim();
+  const box = document.getElementById('v-msg');
+  box.innerHTML = '<div class="sub" style="margin-top:8px">Checking key...</div>';
+  const r = await fetch('/api/verify', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({token})});
+  const d = await r.json();
+  box.innerHTML = d.ok ? '<div class="alert ok">Key verified and ready for activation.</div>' : '<div class="alert err">' + esc(d.detail) + '</div>';
+}
+
+async function submitClaim() {
+  const box = document.getElementById('c-res');
+  const payload = {
+    token: document.getElementById('c-token').value.trim(),
+    contact: document.getElementById('c-contact').value.trim(),
+    details: document.getElementById('c-details').value.trim(),
+    consent: document.getElementById('c-consent').checked,
+  };
+  const r = await fetch('/api/activate', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+  const d = await r.json();
+  if (r.ok && d.ok) {
+    box.innerHTML = '<div class="alert ok">Activation request submitted.<br>Estimated time: <b>' + esc(d.eta.label) + '</b><br>Track progress under «Status & ETA» using your key <code>' + esc(d.token) + '</code>.</div>';
+    document.getElementById('t-token').value = d.token;
+  } else {
+    box.innerHTML = '<div class="alert err">' + esc(d.detail || 'Error') + '</div>';
+  }
+}
+
+async function trackKey() {
+  const tok = document.getElementById('t-token').value.trim();
+  const box = document.getElementById('t-res');
+  if (!tok) return;
+  const r = await fetch('/api/track/' + encodeURIComponent(tok));
+  const d = await r.json();
+  if (!r.ok) { box.innerHTML = '<div class="alert err">' + esc(d.detail) + '</div>'; return; }
+  const st = {in_progress:'In progress', completed:'Completed', cancelled:'Cancelled'}[d.status] || d.status;
+  let timer = '';
+  if (d.status === 'in_progress') {
+    timer = '<div class="timer-card"><div class="sub" style="margin:0">Estimated remaining time</div><div class="timer-big">' + esc(d.eta.label) + '</div><div class="sub" style="margin:0">Decreases every 2 hours (next update in ~' + d.eta.next_step_min + ' min)</div></div>';
+  }
+  box.innerHTML = '<div class="alert ok"><b>Status:</b> ' + esc(st) + '<br><b>Submitted:</b> ' + esc(d.created_at) + (d.operator_note ? '<br><b>Operator note:</b> ' + esc(d.operator_note) : '') + '</div>' + timer;
+}
+
+async function sendTicket() {
+  const box = document.getElementById('s-res');
+  const payload = {
+    claim_ref: document.getElementById('s-ref').value.trim(),
+    contact: document.getElementById('s-contact').value.trim(),
+    subject: document.getElementById('s-subj').value.trim(),
+    message: document.getElementById('s-body').value.trim(),
+    consent: document.getElementById('s-consent').checked,
+  };
+  const r = await fetch('/api/support', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+  const d = await r.json();
+  if (r.ok && d.ok) {
+    box.innerHTML = '<div class="alert ok">Ticket created. Save your thread code: <b>' + esc(d.access_code) + '</b></div>';
+    document.getElementById('s-code').value = d.access_code;
+    openTicket();
+  } else {
+    box.innerHTML = '<div class="alert err">' + esc(d.detail) + '</div>';
+  }
+}
+
+async function openTicket() {
+  const code = document.getElementById('s-code').value.trim();
+  const box = document.getElementById('s-chat');
+  if (!code) return;
+  const r = await fetch('/api/support/' + encodeURIComponent(code));
+  const d = await r.json();
+  if (!r.ok) { box.innerHTML = '<div class="alert err">' + esc(d.detail) + '</div>'; return; }
+  ACTIVE_TICKET = d.access_code;
+  let h = '<div class="sub" style="margin-bottom:8px"><b>' + esc(d.subject) + '</b> · <span class="pill">' + esc(d.status) + '</span></div>';
+  d.messages.forEach(m => {
+    h += '<div class="bubble ' + (m.sender==='operator'?'op':'') + '"><b>' + (m.sender==='operator'?'Operator':'You') + '</b> <span style="color:var(--muted);font-size:12px">' + esc(m.at) + '</span><div>' + esc(m.body) + '</div></div>';
+  });
+  h += '<div class="inline" style="margin-top:10px"><input id="s-rep" placeholder="Write a reply..."><button class="btn ghost" onclick="replyTicket()">Send</button></div>';
+  box.innerHTML = h;
+}
+
+async function replyTicket() {
+  const msg = document.getElementById('s-rep').value.trim();
+  if (!msg || !ACTIVE_TICKET) return;
+  await fetch('/api/support/' + encodeURIComponent(ACTIVE_TICKET) + '/reply', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({message:msg})});
+  openTicket();
+}
+</script></body></html>""".replace("__CSS__", BASE_CSS).replace("__EXAMPLE__", CODE_EXAMPLE)
+
+HTML_ADMIN = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>G3 Key Hub — Панель оператора</title>__CSS__</head><body>
+<div class="shell">
+  <header>
+    <div class="logo"><div class="logo-mark">G3</div>Панель оператора</div>
+    <a href="/">← На сайт</a>
+  </header>
+
+  <div id="login-box" class="panel" style="max-width:460px">
+    <h1 style="font-size:20px">Вход оператора</h1>
+    <label>Пароль (ADMIN_PASSWORD)</label>
+    <div class="inline">
+      <input id="adm-pass" type="password" placeholder="Введите пароль">
+      <button class="btn" onclick="admLogin()">Войти</button>
+    </div>
+    <div id="adm-err"></div>
+  </div>
+
+  <div id="adm-panel" style="display:none">
+    <div class="inline" style="margin-bottom:16px;flex-wrap:wrap">
+      <button class="btn ghost" onclick="loadAdmin()">🔄 Обновить список</button>
+      <button id="maint-btn" class="btn" onclick="toggleMaint()">...</button>
+    </div>
+    <div class="grid">
+      <div>
+        <h3 style="margin-bottom:12px">Заявки на активацию</h3>
+        <div id="adm-reqs"></div>
+      </div>
+      <div>
+        <h3 style="margin-bottom:12px">Обращения поддержки</h3>
+        <div id="adm-tickets"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const esc = s => String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let TOKEN = sessionStorage.getItem('adm_tok') || '';
+if (TOKEN) loadAdmin();
+
+async function admLogin() {
+  const r = await fetch('/api/admin/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({password:document.getElementById('adm-pass').value})});
+  const d = await r.json();
+  if (r.ok && d.ok) { TOKEN = d.token; sessionStorage.setItem('adm_tok', TOKEN); loadAdmin(); }
+  else document.getElementById('adm-err').innerHTML = '<div class="alert err">' + esc(d.detail) + '</div>';
+}
+
+async function toggleMaint() {
+  await fetch('/api/admin/maintenance', {method:'POST', headers:{'X-Admin-Token':TOKEN}});
+  loadAdmin();
+}
+
+async function loadAdmin() {
+  const r = await fetch('/api/admin/data', {headers:{'X-Admin-Token':TOKEN}});
+  if (!r.ok) { sessionStorage.removeItem('adm_tok'); return; }
+  const d = await r.json();
+  document.getElementById('login-box').style.display = 'none';
+  document.getElementById('adm-panel').style.display = 'block';
+  document.getElementById('maint-btn').textContent = d.maintenance ? '🟢 Открыть сайт (сейчас тех. перерыв)' : '🔴 Закрыть сайт на тех. перерыв';
+
+  document.getElementById('adm-reqs').innerHTML = d.requests.map(o => `
+    <div class="side-card">
+      <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <code class="mono" style="color:var(--accent)">${esc(o.claim_token)}</code>
+        <span class="pill">${esc(o.eta.label)}</span>
+      </div>
+      <div class="sub" style="margin:8px 0 4px">Контакт: <b>${esc(o.contact)}</b> · ${esc(o.created_at)}</div>
+      <div class="sub" style="margin:0 0 10px">Комментарий: ${esc(o.details || '—')}</div>
+      <div class="inline">
+        <select id="st-${o.row_id}">
+          <option value="in_progress" ${o.status==='in_progress'?'selected':''}>В работе</option>
+          <option value="completed" ${o.status==='completed'?'selected':''}>Выполнено</option>
+          <option value="cancelled" ${o.status==='cancelled'?'selected':''}>Отменено</option>
+        </select>
+        <input id="nt-${o.row_id}" value="${esc(o.operator_note)}" placeholder="Заметка клиенту">
+        <button class="btn" onclick="saveReq(${o.row_id})">ОК</button>
+      </div>
+    </div>`).join('') || '<div class="sub">Заявок пока нет</div>';
+
+  document.getElementById('adm-tickets').innerHTML = d.tickets.map(t => `
+    <div class="side-card">
+      <div><b>${esc(t.subject)}</b> · <span class="pill">${esc(t.status)}</span></div>
+      <div class="sub" style="margin:4px 0 8px">Чат: <code>${esc(t.access_code)}</code> · Ключ: <code>${esc(t.claim_ref||'—')}</code> · ${esc(t.contact)}</div>
+      ${t.messages.map(m => `<div class="bubble ${m.sender==='operator'?'op':''}"><b>${m.sender==='operator'?'Оператор':'Клиент'}:</b> ${esc(m.body)}</div>`).join('')}
+      <div class="inline" style="margin-top:8px">
+        <input id="rep-${esc(t.access_code)}" placeholder="Ответ клиенту...">
+        <button class="btn" onclick="sendReply('${esc(t.access_code)}')">Ответить</button>
+      </div>
+    </div>`).join('') || '<div class="sub">Обращений пока нет</div>';
+}
+
+async function saveReq(rid) {
+  await fetch('/api/admin/requests/' + rid, {
+    method:'POST', headers:{'Content-Type':'application/json','X-Admin-Token':TOKEN},
+    body:JSON.stringify({status:document.getElementById('st-'+rid).value, operator_note:document.getElementById('nt-'+rid).value})
+  });
+  loadAdmin();
+}
+
+async function sendReply(code) {
+  const msg = document.getElementById('rep-'+code).value.trim();
+  if (!msg) return;
+  await fetch('/api/admin/support/' + encodeURIComponent(code) + '/reply', {
+    method:'POST', headers:{'Content-Type':'application/json','X-Admin-Token':TOKEN},
+    body:JSON.stringify({message:msg})
+  });
+  loadAdmin();
+}
+</script></body></html>""".replace("__CSS__", BASE_CSS)
+
+HTML_PRIVACY = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Privacy Policy — G3 Key Hub</title>__CSS__</head><body>
+<div class="shell"><div class="panel">
+  <h1>Privacy Policy</h1>
+  <p>1. We only process information necessary to fulfill your activation request and provide support: your one-time <code>G3-...</code> claim key, contact details, optional comment, and submission timestamp.</p>
+  <p>2. We <b>never request or store</b> passwords, 2FA secrets, or backup codes for any third-party accounts.</p>
+  <p>3. Submitted details are used solely by the operator to handle your request and communicate with you, and are not shared with third parties.</p>
+  <p>4. You may request deletion of your support tickets at any time through the Support section.</p>
+  <a href="/">← Back to Portal</a>
+</div></div></body></html>""".replace("__CSS__", BASE_CSS)
+
+HTML_TERMS = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Terms of Service — G3 Key Hub</title>__CSS__</head><body>
+<div class="shell"><div class="panel">
+  <h1>Terms of Service</h1>
+  <p>1. Each <code>G3-...</code> claim key is single-use and binds to one activation request upon submission.</p>
+  <p>2. Requests are handled manually by an operator. The estimated turnaround time is 30–37 hours and is displayed on the Status & ETA tab.</p>
+  <p>3. By submitting a form, you confirm that your contact information is accurate and that you accept our Privacy Policy.</p>
+  <a href="/">← Back to Portal</a>
+</div></div></body></html>""".replace("__CSS__", BASE_CSS)
+
+
+# ================= ВЕБ-СЕРВЕР + ЗАПУСК =================
+async def start_web_server():
+    app = web.Application()
+    app.router.add_get("/", w_page_index)
+    app.router.add_get("/admin", w_page_admin)
+    app.router.add_get("/privacy", w_page_privacy)
+    app.router.add_get("/terms", w_page_terms)
+    app.router.add_get("/health", lambda _: web.Response(text="OK"))
+
+    app.router.add_post("/api/verify", w_api_verify)
+    app.router.add_post("/api/activate", w_api_activate)
+    app.router.add_get("/api/track/{token}", w_api_track)
+    app.router.add_post("/api/support", w_api_create_support)
+    app.router.add_get("/api/support/{code}", w_api_get_support)
+    app.router.add_post("/api/support/{code}/reply", w_api_user_reply)
+
+    app.router.add_post("/api/admin/login", w_api_admin_login)
+    app.router.add_get("/api/admin/data", w_api_admin_data)
+    app.router.add_post("/api/admin/maintenance", w_api_admin_toggle_maint)
+    app.router.add_post("/api/admin/requests/{rid}", w_api_admin_update_req)
+    app.router.add_post("/api/admin/support/{code}/reply", w_api_admin_reply)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", "10000"))
+    await web.TCPSite(runner, "0.0.0.0", port).start()
+
+
+async def keep_alive_loop():
+    if "example.com" in SITE_URL:
+        return
+    url = f"{SITE_URL}/health"
+    timeout = ClientTimeout(total=15)
+    while True:
+        await asyncio.sleep(600)
+        try:
+            async with ClientSession(timeout=timeout) as session:
+                async with session.get(url) as r:
+                    logging.info(f"Keep-alive ping {url} -> {r.status}")
+        except Exception as e:
+            logging.warning(f"Keep-alive error: {e}")
+
+
+async def main():
+    global BOT_INSTANCE
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN is not set!")
+    init_db()
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    BOT_INSTANCE = bot
+    await start_web_server()
+    asyncio.create_task(keep_alive_loop())
+    await bot.delete_webhook(drop_pending_updates=True)
+    dp = Dispatcher()
+    dp.include_router(router)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
